@@ -1499,7 +1499,7 @@ def test_detect_mode_fast_uses_fewer_samples(tmp_path, monkeypatch):
         captured.update(kwargs)
         return original_detect(*args, **kwargs)
 
-    monkeypatch.setattr("videowipe.detect.detect_clean_candidates", spy_detect)
+    monkeypatch.setattr("videowipe.detection.candidates.detect_clean_candidates", spy_detect)
     monkeypatch.setattr(WipeEngine, "_ensure_model", lambda self: None)
 
     engine = WipeEngine(task="clean", detector=FakeDetector(), detect_mode="fast")
@@ -1534,7 +1534,7 @@ def test_detect_mode_sensitive_uses_more_samples(tmp_path, monkeypatch):
         captured.update(kwargs)
         return original_detect(*args, **kwargs)
 
-    monkeypatch.setattr("videowipe.detect.detect_clean_candidates", spy_detect)
+    monkeypatch.setattr("videowipe.detection.candidates.detect_clean_candidates", spy_detect)
     monkeypatch.setattr(WipeEngine, "_ensure_model", lambda self: None)
 
     engine = WipeEngine(task="clean", detector=FakeDetector(), detect_mode="sensitive")
@@ -1659,7 +1659,7 @@ def test_engine_detect_mode_override_in_process(tmp_path, monkeypatch):
         captured.update(kwargs)
         return original_detect(*args, **kwargs)
 
-    monkeypatch.setattr("videowipe.detect.detect_clean_candidates", spy_detect)
+    monkeypatch.setattr("videowipe.detection.candidates.detect_clean_candidates", spy_detect)
     monkeypatch.setattr(WipeEngine, "_ensure_model", lambda self: None)
 
     # Constructor says fast, process() says sensitive

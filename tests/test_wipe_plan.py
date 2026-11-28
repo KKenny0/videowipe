@@ -9,7 +9,6 @@ import cv2
 import numpy as np
 import pytest
 
-import videowipe.detect as detect_module
 from videowipe.detect import (
     CleanCandidate,
     CleanDetectionResult,
@@ -24,7 +23,6 @@ from videowipe.plan import (
     Source,
     Track,
     WipePlan,
-    build_refined_wipe_plan,
     build_wipe_plan,
     compute_source,
     execution_masks,
@@ -34,7 +32,7 @@ from videowipe.plan import (
     segments_from_presence,
     validate_plan,
 )
-from videowipe.planning import CleanPlanDraft, finalize
+from videowipe.planning import CleanPlanDraft, build_refined_wipe_plan, finalize
 
 # ── fixtures / helpers ───────────────────────────────────────────────────────
 
@@ -228,7 +226,7 @@ def test_refinement_rejects_premature_decode(monkeypatch):
         def release(self):
             pass
 
-    monkeypatch.setattr(detect_module.cv2, "VideoCapture", lambda _path: Capture())
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _path: Capture())
     candidate = _candidate(presence_frames=[0])
     result = CleanDetectionResult(
         [candidate], (100, 100), sample_indices=[0],
@@ -285,7 +283,7 @@ def test_exact_decode_shares_detector_and_leaves_keep_track_unchanged(monkeypatc
             pass
 
     capture = Capture()
-    monkeypatch.setattr(detect_module.cv2, "VideoCapture", lambda _path: capture)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _path: capture)
 
     class Detector:
         calls = 0
@@ -462,8 +460,8 @@ def test_signed_mask_roundtrip_preserves_execution_projection(tmp_path):
     assert all(np.array_equal(a, b) for a, b in zip(before, execution_masks(loaded), strict=False))
 
 
-def test_legacy_refined_plan_entrypoint_delegates_with_loaded_actions(monkeypatch):
-    import videowipe.planning as planning
+def test_refined_plan_entrypoint_preserves_loaded_actions(monkeypatch):
+    from videowipe.detection import temporal
 
     result = SimpleNamespace(
         candidates=[_candidate(cid="c1", presence_frames=[0, 20, 40, 59])],
@@ -472,7 +470,7 @@ def test_legacy_refined_plan_entrypoint_delegates_with_loaded_actions(monkeypatc
     )
     calls = []
     monkeypatch.setattr(
-        planning,
+        temporal,
         "refine_temporal_presence",
         lambda *args, **kwargs: calls.append((args, kwargs)) or ["refined"],
     )

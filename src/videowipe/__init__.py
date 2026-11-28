@@ -3,7 +3,7 @@
 __version__ = "0.11.0"
 
 from videowipe.api import CancellationToken, ProgressEvent, WipeRequest, WipeResult
-from videowipe.detect import (
+from videowipe.detection import (
     CleanCandidate,
     CleanDetectionResult,
     DBNetDetector,

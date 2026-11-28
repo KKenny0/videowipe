@@ -7,7 +7,7 @@ import subprocess
 from collections.abc import Iterable
 
 from videowipe._infra import split_command
-from videowipe.detect import CleanCandidate
+from videowipe.detection.types import CleanCandidate
 
 _AGENT_COMMANDS = {
     "codex": ["codex", "exec", "-"],

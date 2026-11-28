@@ -9,7 +9,6 @@ import cv2
 import numpy as np
 import pytest
 
-import videowipe.detect as detect_module
 from videowipe.detect import (
     CleanCandidate,
     CleanDetectionResult,
@@ -17,6 +16,7 @@ from videowipe.detect import (
     detect_clean_candidates,
     refine_temporal_presence,
 )
+from videowipe.detection import candidates as candidate_detection
 from videowipe.plan import Segment, compute_source
 from videowipe.planning import CleanPlanDraft, finalize
 
@@ -1359,7 +1359,7 @@ def test_clean_detection_streams_main_then_fallback_with_exact_output(monkeypatc
             )]
 
     monkeypatch.setattr(
-        detect_module, "_iter_sample_frames_with_indices", sample_frames,
+        candidate_detection, "iter_sample_frames_with_indices", sample_frames,
     )
     result = detect_clean_candidates(
         "unused.mp4", FakeDetector(), sample_count=3,

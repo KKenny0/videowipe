@@ -7,7 +7,7 @@ Update each phase status and its verification evidence when it lands.
 | --- | --- | --- |
 | 1 | Lint & AST architecture gates, delete dead `core/`, initial ADR | Completed |
 | 2 | Config & infra SSOT (`_config.py`, `_infra.py`), `weights.py` fixes, library logging | Completed |
-| 3 | Break `plan` ↔ `planning` cycle, typed `SpatialSegment`, split `detect.py` into `detection/` | Pending |
+| 3 | Break `plan` ↔ `planning` cycle, typed `SpatialSegment`, split `detect.py` into `detection/` | Completed |
 | 4 | Invert `WipeEngine.run()` backbone, remove `tasks/` shell, update `AGENTS.md`, tighten `cli.py` | Pending |
 | 5 | Decouple `server/` layers, `create_app` / `JobStore` factory, decompose `Job` state | Pending |
 | 6 | Modularize local Web UI (`web/static/*` native ESM + CSS + logo asset) | Pending |
@@ -22,8 +22,9 @@ baseline. Delete an exception in the change that removes its last use.
   permits console output in the CLI, the ProPainter adapter, and
   `WipeEngine._confirm_candidates`. It also requires `_config` and `_infra`
   to have zero internal package imports.
-- Phase 3 empties `ALLOWED_CYCLES` and removes the `plan → planning` layer
-  exception. `planning` continues to consume the plan contract.
+- Phase 3 empties `ALLOWED_CYCLES`. The AST gate limits `plan` to
+  `_config`, `_infra`, and `errors` within VideoWipe and keeps
+  `detection` independent of planning and execution layers.
 - Phase 4 removes the direct `server.app → inpainters.sttn.get_inpaint_mode`
   import.
 - Phase 5 removes `server.app` access to `WipeEngine._refine_review` (1),
@@ -60,6 +61,25 @@ matched the pre-Phase 2 outputs byte for byte. Binary-mask IoU against the
 checked-in masks was 0.182804 for `chinese1`, 0.302420 for `english1`, and
 0.194516 for `others` in both runs. The WipePlan comparison used provisional
 plans before temporal refinement.
+
+Phase 3 passed `.venv/bin/python -m ruff check src/videowipe tests scripts`,
+`.venv/bin/python -m pytest -q`, and `make check PYTHON=.venv/bin/python` on
+Apple Silicon with Python 3.12.12 and OpenCV 4.14.0. Pytest reported 495
+passed and 6 skipped because PyTorch was absent. All 44 public package
+exports matched Phase 2 by name and order. New tests cover malformed
+spatial segment JSON, including strict types and coordinate bounds.
+
+Compared Phase 3 with Phase 2 (`9ec1dab`) using the same local
+`ppocrv5_det_mob.onnx` weights, balanced detection, and OCR off. Binary
+and feathered (radius 3) detection masks matched by SHA-256. IoU against
+the checked-in PNGs remained 0.182804 for `chinese1`, 0.302420 for
+`english1`, and 0.194516 for `others`.
+
+For each video, the provisional v1, reviewed v2 with a protection region,
+and temporally refined v3 plans produced byte-identical JSON and NPZ files.
+Their serialized dictionaries, trial keys, union masks, and radius-3
+execution masks matched, including all 1,629 frames for each plan version.
+The comparison files were written under the system temporary directory.
 
 Run `make check` for each phase. For mask-quality changes, compare generated
 masks against the checked-in examples under `input/detext_examples/mask/`.

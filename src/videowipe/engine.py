@@ -62,7 +62,7 @@ from videowipe.tasks.detext import DetextTask
 from videowipe.weights import ensure_onnx_weights, ensure_weight
 
 if TYPE_CHECKING:
-    from videowipe.detect import TextDetector
+    from videowipe.detection.dbnet import TextDetector
 
 logger = logging.getLogger(__name__)
 
@@ -509,7 +509,7 @@ class WipeEngine:
                     logger.info("Preview saved to %s", output)
                     return output
             else:
-                from videowipe.detect import detect_subtitle_mask
+                from videowipe.detection.dbnet import detect_subtitle_mask
                 mask_arr = detect_subtitle_mask(video, detector=det)
                 # Save auto-detected mask for inspection
                 cv2.imwrite(
@@ -794,7 +794,7 @@ class WipeEngine:
     def _refine_review(self, video, machine_plan, reviewed_plan, evidence_path,
                        on_progress=None, cancellation=None, output_dir=None):
         """Local web adapter; all detector work uses the engine execution lock."""
-        from videowipe.detect import _default_detector
+        from videowipe.detection.dbnet import default_detector
         from videowipe.planning import refine_review
 
         if not self._run_lock.acquire(blocking=False):
@@ -805,7 +805,7 @@ class WipeEngine:
         try:
             self._check_cancelled()
             if self._detector is None:
-                self._detector = _default_detector()
+                self._detector = default_detector()
             detector = self._detector
             return refine_review(
                 video, machine_plan, reviewed_plan, evidence_path, detector,
@@ -911,7 +911,7 @@ class WipeEngine:
 
     @staticmethod
     def _write_clean_artifacts(draft, selected_ids, output):
-        from videowipe.detect import write_clean_artifacts
+        from videowipe.detection.artifacts import write_clean_artifacts
 
         candidates = list(draft.candidates)
         write_clean_artifacts(

@@ -13,23 +13,27 @@ import cv2
 import numpy as np
 
 from videowipe._config import MAX_SPATIAL_BOXES_PER_FRAME
-from videowipe.detect import (
-    CleanCandidate,
-    CleanDetectionResult,
-    TextBox,
-    _bbox,
-    _contrast_recovered_boxes,
-    _needs_contrast_recovery,
+from videowipe.detection import temporal
+from videowipe.detection.candidates import bbox_from_points, resolve_detect_params
+from videowipe.detection.intent import (
     infer_regions_from_text,
     infer_targets_from_text,
     normalize_target,
-    refine_temporal_presence,
-    resolve_detect_params,
     resolve_requested_targets,
     select_clean_candidates,
 )
+from videowipe.detection.types import CleanCandidate, CleanDetectionResult, TextBox
 from videowipe.errors import ProcessingCancelledError
-from videowipe.plan import Segment, Source, WipePlan, _spatial_mask, build_wipe_plan, compute_source, validate_plan
+from videowipe.plan import (
+    Segment,
+    Source,
+    SpatialSegment,
+    WipePlan,
+    _spatial_mask,
+    build_wipe_plan,
+    compute_source,
+    validate_plan,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -260,7 +264,7 @@ def prepare(
     warn: Callable[[str], None] = logger.warning,
 ) -> CleanPlanDraft:
     """Interpret a request, detect candidates, and return its reviewable draft."""
-    from videowipe.detect import detect_clean_candidates
+    from videowipe.detection.candidates import detect_clean_candidates
 
     target_list = list(targets)
     region_list = list(regions)
@@ -346,7 +350,7 @@ def finalize(
         draft._resolved_request.get("detect_mode") != "fast"
         if refine is None else refine
     )
-    return _finalize_result(
+    return build_refined_wipe_plan(
         draft._video_path,
         draft._result,
         draft._source,
@@ -357,138 +361,6 @@ def finalize(
         progress=progress,
         check_cancelled=check_cancelled,
     )
-
-
-def _leading_extensions(frame, boxes, min_x):
-    """Recover leading glyphs clipped off a box by low horizontal contrast.
-
-    Same conservative evidence as descender tails — neutral light/faint pixels
-    with adjacent dark contrast — searched left of each box within the track
-    bbox and at most half the box height, so bright scenery can only qualify
-    when a dark separation borders it. White-on-white flashes carry no dark
-    contrast and never qualify.
-    """
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    extra = []
-    for x1, y1, _x2, y2 in boxes:
-        left = max(int(min_x), x1 - max(12, (y2 - y1 + 1) // 2))
-        if left >= x1:
-            continue
-        strip = gray[y1:y2+1, left:x1]
-        color = frame[y1:y2+1, left:x1]
-        blue, green, red = color[..., 0], color[..., 1], color[..., 2]
-        high = np.maximum(np.maximum(blue, green), red)
-        low = np.minimum(np.minimum(blue, green), red)
-        neutral = high - low <= 40
-        light = ((strip >= 180) & neutral).astype(np.uint8)
-        if not light.any():
-            continue
-        glyph = ((light > 0)
-                 | (((strip >= 128) & neutral)
-                    & cv2.dilate(light, np.ones((5, 5), np.uint8)))).astype(np.uint8)
-        support = cv2.dilate((strip <= 90).astype(np.uint8), np.ones((3, 3), np.uint8))
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(glyph)
-        for label in range(1, count):
-            x, y, width, height, _ = stats[label]
-            component = labels[y:y+height, x:x+width] == label
-            if (width < 3 or height < max(3, (y2 - y1 + 1) // 4)
-                    or not np.any(support[y:y+height, x:x+width][component])
-                    or not np.any(light[y:y+height, x:x+width][component])):
-                continue
-            # The leading glyph belongs to the same text line, so it inherits the
-            # row's vertical band instead of its own core extent.
-            extra.append([left+int(x), y1, left+int(x+width)-1, y2])
-    return sorted({tuple(box) for box in extra})
-
-
-def _descender_extensions(frame, boxes):
-    """Recover narrow glyph tails supported by contrasting lower-edge pixels.
-
-    Conservative light glyph / dark edge evidence only; other subtitle styles
-    retain their detector geometry. White tails use the existing 20% glyph margin;
-    black tails retain their three-pixel search limit.
-    """
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    extra = []
-    for x1, y1, x2, y2 in boxes:
-        top, end = y1, min(gray.shape[0], y2+1+max(3, int(np.ceil((y2-y1+1)*.2))))
-        strip = gray[top:end, x1:x2+1]
-        color = frame[top:end, x1:x2+1]
-        blue, green, red = color[..., 0], color[..., 1], color[..., 2]
-        high = np.maximum(np.maximum(blue, green), red)
-        low = np.minimum(np.minimum(blue, green), red)
-        neutral = high - low <= 40
-        light = ((strip >= 180) & neutral).astype(np.uint8)
-        dark = (strip < 16).astype(np.uint8)
-        dark[:max(0, y2-8-top)] = 0
-        dark[y2+4-top:] = 0
-        kernel = np.ones((9,9),np.uint8)
-        # A weak light band connects antialiased edges to the bright glyph;
-        # it cannot qualify without a bright seed and adjacent dark contrast.
-        faint = ((strip >= 128) & neutral).astype(np.uint8)
-        faint &= cv2.dilate(light, np.ones((3,3), np.uint8))
-        contrast = (strip <= 90).astype(np.uint8)
-        candidates = ((dark, cv2.dilate(light, kernel), dark),
-                      (faint, cv2.dilate(contrast, kernel), light))
-        for pixels, support, seed in candidates:
-            count, labels, stats, _ = cv2.connectedComponentsWithStats(pixels)
-            for label in range(1, count):
-                x, y, width, height, _ = stats[label]
-                bottom = top+y+height-1
-                if (top+y > y2 or bottom <= y2
-                        or (pixels is faint and (bottom == end-1 or x == 0 or x+width == strip.shape[1]))
-                        ):
-                    continue
-                component = labels[y:y+height, x:x+width] == label
-                if (not np.any(support[y:y+height, x:x+width][component])
-                        or not np.any(seed[y:y+height, x:x+width][component])):
-                    continue
-                # Neighboring letters may share one outline above the edge; only
-                # measure each disconnected tail below it, not the whole word.
-                tail = component[y2-top+1-y:].astype(np.uint8)
-                _, _, tails, _ = cv2.connectedComponentsWithStats(tail)
-                for tx, ty, tw, th, _ in tails[1:]:
-                    if tw <= y2-y1+1:
-                        extra.append([x1+int(x+tx), y2+1+int(ty),
-                                      x1+int(x+tx+tw)-1, y2+int(ty+th)])
-    return sorted({tuple(box) for box in extra})
-
-
-def _recover_descenders(plan, tracks, video_path, check_cancelled):
-    frames = {t.id: {i: row['boxes'] for row in t.spatial_segments
-                    for i in range(row['start'], row['end'])} for t in tracks}
-    indices = sorted({i for rows in frames.values() for i in rows})
-    if not indices:
-        return
-    reader = cv2.VideoCapture(video_path)
-    try:
-        if not reader.isOpened() or not reader.set(cv2.CAP_PROP_POS_FRAMES, indices[0]):
-            raise ValueError('Cannot read subtitle outline evidence')
-        for i in range(indices[0], indices[-1]+1):
-            if check_cancelled is not None:
-                check_cancelled()
-            ok, frame = reader.read()
-            if not ok:
-                raise ValueError(f'Cannot decode subtitle outline frame {i}')
-            for track in tracks:
-                boxes = frames[track.id].get(i)
-                if boxes is None:
-                    continue
-                extra = (_descender_extensions(frame, boxes)
-                         + [list(box) for box in _leading_extensions(frame, boxes, track.bbox[0])])
-                if len(boxes) + len(extra) <= MAX_SPATIAL_BOXES_PER_FRAME:
-                    frames[track.id][i] = boxes + [list(b) for b in extra]
-    finally:
-        reader.release()
-    for track in tracks:
-        rows = []
-        for i, boxes in sorted(frames[track.id].items()):
-            if rows and rows[-1]['end'] == i and rows[-1]['boxes'] == boxes:
-                rows[-1]['end'] = i+1
-            else:
-                rows.append(dict(start=i, end=i+1, boxes=boxes))
-        track.spatial_segments = rows
-        track.mask = _spatial_mask(track, (plan.source.height, plan.source.width))
 
 
 def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, check_cancelled=None):
@@ -551,7 +423,7 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
     for index in gap_frames & evidence.keys():
         boxes = evidence[index]
         tracks_here = gap_tracks.get(index, ())
-        if any(_needs_contrast_recovery(boxes, track.bbox, frame_w, frame_h)
+        if any(temporal.needs_contrast_recovery(boxes, track.bbox, frame_w, frame_h)
                for track in tracks_here):
             needs_probe.add(index)
     if needs_probe and video_path is not None:
@@ -592,12 +464,12 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
                 # unreadable frames and detector errors above never get one.
                 if not detect_failed:
                     for track in gap_tracks.get(index, ()):
-                        if not _needs_contrast_recovery(
+                        if not temporal.needs_contrast_recovery(
                             boxes, track.bbox, frame.shape[1], frame.shape[0],
                         ):
                             continue
                         try:
-                            boxes = boxes + _contrast_recovered_boxes(result.detector, frame, track.bbox)
+                            boxes = boxes + temporal.contrast_recovered_boxes(result.detector, frame, track.bbox)
                         except ProcessingCancelledError:
                             raise
                         except Exception as exc:
@@ -620,7 +492,7 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
         return any(
             bx1 <= (cx1 + cx2) / 2 <= bx2 and by1 <= (cy1 + cy2) / 2 <= by2
             for box in boxes
-            for cx1, cy1, cx2, cy2 in [_bbox(box.points, frame_w, frame_h)]
+            for cx1, cy1, cx2, cy2 in [bbox_from_points(box.points, frame_w, frame_h)]
         )
 
     for track in plan.remove_tracks:
@@ -645,6 +517,8 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
                 normalized.append(segment)
         track.segments = normalized
     evidence = sorted(evidence.items())
+    spatial_tracks = []
+    boxes_by_track: dict[str, dict[int, list[tuple[int, int, int, int]]]] = {}
     for track in plan.remove_tracks:
         if (track.id not in eligible or "bbox-override" in track.decision_reason
                 or (selected_ids is not None and track.id not in selected_ids)):
@@ -659,7 +533,7 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
                 continue
             local = []
             for box in boxes:
-                bx1, by1, bx2, by2 = _bbox(box.points, w, h)
+                bx1, by1, bx2, by2 = bbox_from_points(box.points, w, h)
                 if x1 <= (bx1+bx2)/2 <= x2 and y1 <= (by1+by2)/2 <= y2:
                     local.append((bx1, by1, bx2, by2))
             if not local:
@@ -667,9 +541,9 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
             margin = max(4, int(np.ceil(np.median([b[3]-b[1]+1 for b in local]) * .2)))
             local = sorted({(max(0, a-14), max(0, b-margin), min(w-1, c+14), min(h-1, d+margin))
                             for a,b,c,d in local})
-            if len(local) > 64:
+            if len(local) > MAX_SPATIAL_BOXES_PER_FRAME:
                 raise ValueError(f"Too many local subtitle boxes at frame {index}")
-            local_frames[index] = [list(box) for box in local]
+            local_frames[index] = local
         # Merge only when every gap frame has positive local detector evidence.
         # Empty, failed, and unobserved frames never inherit neighboring boxes.
         segs = sorted(track.segments, key=lambda s: s.start)
@@ -685,7 +559,7 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
                 else:
                     rebuilt.append(seg)
             track.segments = rebuilt
-        rows = []
+        stabilized = {}
         for index, boxes in sorted(local_frames.items()):
             neighborhood = list(boxes)
             for direction in (-1, 1):
@@ -698,24 +572,28 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
             # clips accents in one frame. Width stays local to the current text.
             top = min(b[1] for b in neighborhood)
             bottom = max(b[3] for b in neighborhood)
-            boxes = [[a, top, c, bottom] for a, _, c, _ in boxes]
-            if rows and rows[-1]["end"] == index and rows[-1]["boxes"] == boxes:
-                rows[-1]["end"] = index + 1
+            stabilized[index] = [(a, top, c, bottom) for a, _, c, _ in boxes]
+        spatial_tracks.append(track)
+        boxes_by_track[track.id] = stabilized
+
+    if video_path is not None:
+        temporal.recover_descenders(
+            video_path, boxes_by_track, {track.id: track.bbox[0] for track in spatial_tracks}, check_cancelled,
+        )
+
+    for track in spatial_tracks:
+        rows: list[SpatialSegment] = []
+        for index, boxes in sorted(boxes_by_track[track.id].items()):
+            if rows and rows[-1].end == index and rows[-1].boxes == boxes:
+                rows[-1].end = index + 1
             else:
-                rows.append({"start": index, "end": index+1, "boxes": boxes})
+                rows.append(SpatialSegment(index, index + 1, boxes))
         track.spatial_segments = rows
         track.mask = _spatial_mask(track, (h, w))
         plan.schema_version = 3
 
-    if video_path is not None:
-        tracks = [t for t in plan.remove_tracks if t.id in eligible
-                  and 'bbox-override' not in t.decision_reason
-                  and (selected_ids is None or t.id in selected_ids)
-                  and t.spatial_segments is not None]
-        _recover_descenders(plan, tracks, video_path, check_cancelled)
 
-
-def _finalize_result(
+def build_refined_wipe_plan(
     video_path: str,
     result: CleanDetectionResult,
     source: Source,
@@ -746,7 +624,7 @@ def _finalize_result(
     if not refine:
         return provisional
 
-    warnings = refine_temporal_presence(
+    warnings = temporal.refine_temporal_presence(
         video_path,
         result,
         {track.id: track.segments for track in provisional.remove_tracks},
@@ -790,7 +668,7 @@ def refine_review(video_path, machine_plan, reviewed_plan, evidence_path, detect
                                          for box in boxes]
                              for index, boxes in evidence["boxes"].items()},
     )
-    warnings = refine_temporal_presence(
+    warnings = temporal.refine_temporal_presence(
         video_path, result,
         {track.id: track.segments for track in machine_plan.tracks if track.id in new_ids},
         machine_plan.source.frame_count, progress=progress,

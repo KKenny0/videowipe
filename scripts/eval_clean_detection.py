@@ -386,13 +386,15 @@ class _BaselineCustody:
 
 
 def _evaluator_source_files() -> list[tuple[str, Path]]:
+    package = Path(videowipe.__file__).resolve().parent
     return [
         ("scripts/eval_clean_detection.py", Path(__file__).resolve()),
         ("src/videowipe/detect.py", Path(sys.modules["videowipe.detect"].__file__).resolve()),
+        *((f"src/videowipe/detection/{path.name}", path) for path in sorted((package / "detection").glob("*.py"))),
         ("src/videowipe/engine.py", Path(sys.modules["videowipe.engine"].__file__).resolve()),
         ("src/videowipe/plan.py", Path(sys.modules["videowipe.plan"].__file__).resolve()),
         ("src/videowipe/planning.py", Path(sys.modules["videowipe.planning"].__file__).resolve()),
-        ("src/videowipe/weights.py", Path(videowipe.__file__).resolve().parent / "weights.py"),
+        ("src/videowipe/weights.py", package / "weights.py"),
     ]
 
 

@@ -8,8 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src"
 PACKAGE = SOURCE / "videowipe"
 
-# Phase 3 empties this allowlist. Every edge in a larger cycle still fails.
-ALLOWED_CYCLES = {frozenset({"videowipe.plan", "videowipe.planning"})}
+ALLOWED_CYCLES = set()
 
 COMMAND_MODULES = {"videowipe.cli", "videowipe.propainter_wipe"}
 # Phase 4 removes the server's direct imports from inpainter implementations.
@@ -94,7 +93,7 @@ def test_legacy_packages_stay_deleted():
     assert not legacy, "\n".join(legacy)
 
 
-def test_import_graph_has_no_new_cycles():
+def test_import_graph_has_no_cycles():
     graph = {
         module: {_import_target(target) for target, _, _ in _internal_imports(tree, PACKAGES[module])}
         for module, tree in MODULES.items()
@@ -106,7 +105,6 @@ def test_import_graph_has_no_new_cycles():
         for target in sorted(targets):
             if frozenset({source, target}) in ALLOWED_CYCLES:
                 continue
-            # Search the full graph, including the allowed pair, for a return path.
             if path := _path_to(graph, target, source):
                 raise AssertionError("Import cycle: " + " -> ".join((source, *path)))
 
@@ -117,10 +115,11 @@ def test_layer_boundaries():
         "videowipe._infra": set(),
         "videowipe.errors": set(),
         "videowipe.api": {"videowipe.errors"},
-        "videowipe.plan": {"videowipe._config", "videowipe._infra", "videowipe.errors", "videowipe.planning"},
+        "videowipe.plan": {"videowipe._config", "videowipe._infra", "videowipe.errors"},
     }
     forbidden = {
-        "videowipe.models": {"engine", "server", "cli", "plan", "planning", "detect", "inpainters", "tasks"},
+        "videowipe.models": {"engine", "server", "cli", "plan", "planning", "detect", "detection", "inpainters", "tasks"},
+        "videowipe.detection": {"engine", "server", "cli", "plan", "planning", "inpainters", "tasks"},
         "videowipe.inpainters": {"engine", "server", "cli"},
     }
     violations = []

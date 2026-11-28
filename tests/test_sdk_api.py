@@ -490,7 +490,7 @@ def test_plan_does_not_finish_detect_when_preview_write_returns_false(
     video = tmp_path / "input.mp4"
     _write_plan_video(video, frames=2)
     events = []
-    monkeypatch.setattr("videowipe.detect.cv2.imwrite", lambda *_args: False)
+    monkeypatch.setattr("videowipe.detection.artifacts.cv2.imwrite", lambda *_args: False)
 
     with pytest.raises(OSError, match=r"clean_preview\.jpg"):
         WipeEngine(task="clean").plan(

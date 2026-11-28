@@ -859,7 +859,8 @@ def _trial_key(plan, frame_range, identity) -> str:
         "mask": hashlib.sha256(np.ascontiguousarray(track.mask).tobytes()).hexdigest(),
         "dtype": str(track.mask.dtype), "shape": list(track.mask.shape),
         "action": track.action,
-        **({"spatial_segments": track.spatial_segments} if track.spatial_segments is not None else {}),
+        **({"spatial_segments": [segment.to_dict() for segment in track.spatial_segments]}
+           if track.spatial_segments is not None else {}),
     } for track in plan.tracks if track.action != "keep"), key=lambda item: json.dumps(item, sort_keys=True))
     payload = {"source": plan.source.to_dict(), "tracks": tracks,
                "frames": list(frame_range), "runtime": identity}

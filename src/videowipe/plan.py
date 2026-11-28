@@ -13,7 +13,6 @@ import json
 import os
 from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
@@ -94,6 +93,37 @@ class Segment:
 
 
 @dataclass
+class SpatialSegment:
+    """Frame interval ``[start, end)`` with inclusive pixel rectangles."""
+
+    start: int
+    end: int
+    boxes: list[tuple[int, int, int, int]]
+
+    def to_dict(self) -> dict:
+        return {"start": self.start, "end": self.end, "boxes": [list(box) for box in self.boxes]}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SpatialSegment:
+        if not isinstance(data, Mapping) or data.keys() != {"start", "end", "boxes"}:
+            raise InvalidInputError("invalid spatial segment fields")
+        start, end, boxes = data["start"], data["end"], data["boxes"]
+        _validate_spatial_segment_fields(start, end, boxes)
+        return cls(start, end, [tuple(box) for box in boxes])
+
+
+def _validate_spatial_segment_fields(start, end, boxes) -> None:
+    if type(start) is not int or type(end) is not int:
+        raise InvalidInputError("spatial segments must be ordered, disjoint frame intervals")
+    if not isinstance(boxes, list) or not 1 <= len(boxes) <= MAX_SPATIAL_BOXES_PER_FRAME:
+        raise InvalidInputError(f"spatial segment requires 1-{MAX_SPATIAL_BOXES_PER_FRAME} boxes")
+    for box in boxes:
+        if (not isinstance(box, (list, tuple)) or len(box) != 4
+                or any(type(v) is not int for v in box)):
+            raise InvalidInputError("spatial box exceeds source or has invalid coordinates")
+
+
+@dataclass
 class Track:
     """One addressable candidate in a plan."""
 
@@ -110,11 +140,12 @@ class Track:
     # In-memory only; never serialized to JSON. Loaded from the sidecar NPZ.
     mask: np.ndarray | None = field(default=None, repr=False)
 
-    spatial_segments: list[dict] | None = field(default=None, repr=False)
+    spatial_segments: list[SpatialSegment] | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict:
         return {
-            **({"spatial_segments": deepcopy(self.spatial_segments)} if self.spatial_segments is not None else {}),
+            **({"spatial_segments": [s.to_dict() for s in self.spatial_segments]}
+               if self.spatial_segments is not None else {}),
             "id": self.id,
             "type": self.type,
             "label": self.label,
@@ -129,6 +160,9 @@ class Track:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> Track:
+        spatial_segments = d.get("spatial_segments")
+        if spatial_segments is not None and not isinstance(spatial_segments, list):
+            raise InvalidInputError("invalid spatial segments")
         return cls(
             id=str(d["id"]),
             type=str(d["type"]),
@@ -143,7 +177,8 @@ class Track:
             decision_reason=str(d["decision_reason"]),
             segments=[Segment.from_value(s) for s in d["segments"]],
             mask_key=str(d["mask_key"]),
-            spatial_segments=d.get("spatial_segments"),
+            spatial_segments=[SpatialSegment.from_dict(s) for s in spatial_segments]
+            if spatial_segments is not None else None,
         )
 
     @property
@@ -476,36 +511,6 @@ def build_wipe_plan(
     return plan
 
 
-def build_refined_wipe_plan(
-    video_path: str,
-    result: Any,
-    source: Source,
-    *,
-    refine: bool,
-    request: Mapping[str, Any] | None = None,
-    explicit_remove_ids: set[str] | None = None,
-    explicit_keep_ids: set[str] | None = None,
-    loaded_actions: Mapping[str, str] | None = None,
-    progress: Any = None,
-    check_cancelled: Any = None,
-) -> WipePlan:
-    """Compatibility wrapper for the planning-owned refinement flow."""
-    from videowipe.planning import _finalize_result
-
-    return _finalize_result(
-        video_path,
-        result,
-        source,
-        refine=refine,
-        request=request,
-        explicit_remove_ids=explicit_remove_ids,
-        explicit_keep_ids=explicit_keep_ids,
-        loaded_actions=loaded_actions,
-        progress=progress,
-        check_cancelled=check_cancelled,
-    )
-
-
 # ── validation ───────────────────────────────────────────────────────────────
 
 def validate_plan(
@@ -607,19 +612,14 @@ def validate_plan(
                 raise InvalidInputError("invalid spatial segments")
             end = 0
             for row in t.spatial_segments:
-                if not isinstance(row, dict) or set(row) != {"start", "end", "boxes"}:
+                if not isinstance(row, SpatialSegment):
                     raise InvalidInputError("invalid spatial segment fields")
-                if (type(row["start"]) is not int or type(row["end"]) is not int
-                        or not end <= row["start"] < row["end"] <= frame_count):
+                _validate_spatial_segment_fields(row.start, row.end, row.boxes)
+                if not end <= row.start < row.end <= frame_count:
                     raise InvalidInputError("spatial segments must be ordered, disjoint frame intervals")
-                end = row["end"]
-                if not isinstance(row["boxes"], list) or not 1 <= len(row["boxes"]) <= MAX_SPATIAL_BOXES_PER_FRAME:
-                    raise InvalidInputError(f"spatial segment requires 1-{MAX_SPATIAL_BOXES_PER_FRAME} boxes")
-                for box in row["boxes"]:
-                    if (not isinstance(box, (list, tuple)) or len(box) != 4
-                            or any(type(v) is not int for v in box)
-                            or not 0 <= box[0] <= box[2] < width
-                            or not 0 <= box[1] <= box[3] < height):
+                end = row.end
+                for x1, y1, x2, y2 in row.boxes:
+                    if not (0 <= x1 <= x2 < width and 0 <= y1 <= y2 < height):
                         raise InvalidInputError("spatial box exceeds source or has invalid coordinates")
             if t.mask is not None and not np.array_equal(
                 np.asarray(t.mask).reshape(height, width) > 0,
@@ -752,11 +752,11 @@ def load_wipe_plan(
 def _spatial_mask(track, shape, frame_index=None, *, active_only=False):
     mask = np.zeros(shape, dtype=np.uint8)
     for row in track.spatial_segments:
-        if frame_index is not None and not row["start"] <= frame_index < row["end"]:
+        if frame_index is not None and not row.start <= frame_index < row.end:
             continue
-        if active_only and not any(s.start < row["end"] and s.end > row["start"] for s in track.segments):
+        if active_only and not any(s.start < row.end and s.end > row.start for s in track.segments):
             continue
-        for x1, y1, x2, y2 in row["boxes"]:
+        for x1, y1, x2, y2 in row.boxes:
             mask[y1:y2+1, x1:x2+1] = 1
     return mask
 
@@ -859,7 +859,7 @@ def execution_masks(
         mask.setflags(write=False)
         return mask
 
-    spatial_starts = {i: [row["start"] for row in track.spatial_segments]
+    spatial_starts = {i: [row.start for row in track.spatial_segments]
                       for i, (track, _) in enumerate(prepared) if track.spatial_segments is not None}
 
     def frame_mask(frame_index: int) -> np.ndarray:
@@ -870,8 +870,8 @@ def execution_masks(
                 continue
             rows = prepared[i][0].spatial_segments
             index = bisect_right(spatial_starts[i], frame_index) - 1
-            changed = (rows[index]["start"] if frame_index < rows[index]["end"]
-                       else rows[index]["end"]) if index >= 0 else 0
+            changed = (rows[index].start if frame_index < rows[index].end
+                       else rows[index].end) if index >= 0 else 0
             boundary = max(boundary or 0, changed)
         # Every frame between joint spatial boundaries has exactly the same
         # alpha. Reuse it instead of blurring a full frame on every video frame.
@@ -905,8 +905,8 @@ def _union_projection(prepared, frame_shape, feather_radius=0):
     result = np.zeros(frame_shape, dtype=np.float32 if feather_radius else np.uint8)
     boundaries = sorted({s.start for track, _ in prepared for s in track.segments}
                         | {s.end for track, _ in prepared for s in track.segments})
-    boundaries = sorted(set(boundaries) | {row[key] for track, _ in prepared
-                         for row in (track.spatial_segments or []) for key in ("start", "end")})
+    boundaries = sorted(set(boundaries) | {boundary for track, _ in prepared
+                         for row in (track.spatial_segments or []) for boundary in (row.start, row.end)})
     for frame in boundaries[:-1]:
         np.maximum(result, _project_mask(prepared, _active_tracks(prepared, frame),
                                         frame_shape, feather_radius, frame), out=result)
