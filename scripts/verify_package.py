@@ -14,6 +14,15 @@ REQUIRED_WHEEL_SUFFIXES = {
     "videowipe/engine.py",
     "videowipe/propainter_wipe.py",
 }
+REQUIRED_WEB_FILES = {
+    "videowipe/web/index.html",
+    "videowipe/web/static/api.js",
+    "videowipe/web/static/geometry.js",
+    "videowipe/web/static/logo.png",
+    "videowipe/web/static/store.js",
+    "videowipe/web/static/styles.css",
+    "videowipe/web/static/workspace.js",
+}
 FORBIDDEN_PARTS = {
     "__pycache__",
     ".pytest_cache",
@@ -32,7 +41,7 @@ ALLOWED_SDIST_PREFIXES = ("examples/", "scripts/", "src/", "tests/")
 REQUIRED_SDIST_FILES = {
     "examples/batch_worker.py",
     "examples/custom_inpainter.py",
-}
+} | {f"src/{name}" for name in REQUIRED_WEB_FILES}
 
 
 def _reject_noise(names):
@@ -80,6 +89,7 @@ def verify(dist_dir: Path) -> None:
             suffix for suffix in REQUIRED_WHEEL_SUFFIXES
             if not any(name.endswith(suffix) for name in wheel_names)
         ]
+        missing.extend(sorted(REQUIRED_WEB_FILES.difference(wheel_names)))
         if missing:
             raise SystemExit(f"wheel is missing required files: {missing}")
         metadata_name = next(
@@ -126,6 +136,7 @@ def verify(dist_dir: Path) -> None:
 
     print(f"verified wheel: {wheels[0].name} ({len(wheel_names)} entries)")
     print(f"verified sdist: {sdists[0].name} ({len(sdist_names)} entries)")
+    print(f"verified web UI: {len(REQUIRED_WEB_FILES)} files in each archive")
 
 
 def main() -> None:

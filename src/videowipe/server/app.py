@@ -9,6 +9,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Form, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from videowipe.engine import WipeEngine
@@ -56,6 +57,7 @@ def create_app(
 
     app = FastAPI(title="videowipe", lifespan=lifespan)
     app.state.cleanup_service = service
+    app.mount("/static", StaticFiles(directory=WEB_INDEX.parent / "static"), name="static")
 
     @app.exception_handler(RequestError)
     async def request_error(_request, exc: RequestError):

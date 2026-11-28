@@ -10,7 +10,7 @@ Update each phase status and its verification evidence when it lands.
 | 3 | Break `plan` ↔ `planning` cycle, typed `SpatialSegment`, split `detect.py` into `detection/` | Completed |
 | 4 | Unify engine execution, remove `tasks/`, decompose STTN, and share CLI flags | Completed |
 | 5 | Decouple `server/` layers, `create_app` / `JobStore` factory, decompose `Job` state | Completed |
-| 6 | Modularize local Web UI (`web/static/*` native ESM + CSS + logo asset) | Pending |
+| 6 | Modularize local Web UI (`web/static/*` native ESM + CSS + logo asset) | Completed |
 | 7 | Split `tests/test_boundaries.py` by domain, finalize AST architecture gates & CI checks | Pending |
 
 ## Debt ratchets
@@ -120,6 +120,36 @@ With timestamps fixed, both versions wrote byte-identical schema-v1
 manifests and produced matching snapshots when restoring completed jobs,
 ready previews, and interrupted trials from each other's manifests.
 See [ADR 0002](../adr/0002-server-state-and-cache-ownership.md).
+
+Phase 6 passed `.venv/bin/python -m ruff check src/videowipe tests scripts`,
+`.venv/bin/python -m pytest -q`, and `make check PYTHON=.venv/bin/python` on
+Apple Silicon with Python 3.12.12. Pytest reported 517 passed and 6 skipped
+because PyTorch was absent. All 14 tests in `tests/test_web_assets.py`
+passed, covering HTML references, all six static responses and MIME types,
+traversal rejection, DOM IDs, relative imports, and module syntax checks
+under Node v24.16.0.
+
+The entry HTML shrank from 112,205 to 8,555 bytes. The markup matched
+byte for byte after accounting for the asset references and removed inline
+blocks. All 177 Chinese JavaScript string and template literals matched
+the original. The 12,435-byte PNG matched both original data URIs, and the
+parsed CSS matched after removing the `.prototype` rules and normalizing
+formatting. The OpenAPI schema matched Phase 5.
+
+`.venv/bin/python -m build --outdir /tmp/videowipe-p6-dist` and
+`.venv/bin/python scripts/verify_package.py /tmp/videowipe-p6-dist` exited
+zero. The verifier reported 54 wheel entries and 83 sdist entries, with
+all seven Web UI files present in both archives. These files matched the
+worktree byte for byte. The isolated build used locally cached dependencies
+and a temporary Git index for the untracked files. The temporary output
+directory was removed.
+
+Chrome loaded the six static assets from the local FastAPI server and
+completed a smoke test with the test engine and a synthetic clip. The
+flow covered theme persistence, upload and SSE, keyboard box edits and
+undo, protection and mask controls, trial playback, export, marking an
+issue, job restoration, cache clearing, and reset. The page reported no
+JavaScript errors and made no external requests.
 
 Run `make check` for each phase. For mask-quality changes, compare generated
 masks against the checked-in examples under `input/detext_examples/mask/`.

@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -877,45 +878,54 @@ def test_display_name_is_not_a_storage_path(name, expected):
     assert display_filename(name) == expected
 
 
+def _workspace_function(name):
+    source = (WEB_INDEX.parent / "static" / "workspace.js").read_text(encoding="utf-8")
+    match = re.search(rf"^(?:async )?function {name}\(.*?^\}}", source, re.MULTILINE | re.DOTALL)
+    assert match, f"workspace.js is missing {name}()"
+    return match.group()
+
+
+def _run_ui_js(tmp_path, *sources):
+    for name in ("api", "geometry", "store"):
+        shutil.copyfile(WEB_INDEX.parent / "static" / f"{name}.js", tmp_path / f"{name}.mjs")
+    script = tmp_path / "test.mjs"
+    script.write_text(
+        'import assert from "node:assert/strict";\n' + "\n".join(sources), encoding="utf-8"
+    )
+    subprocess.run(["node", str(script)], check=True)
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="requires node")
-def test_workspace_recommendation_and_stale_trial_state():
-    page = WEB_INDEX.read_text(encoding="utf-8")
-    recommendation = page.split("    function recommend() {", 1)[1].split("    function invalidateTrial()", 1)[0]
-    transition = page.split("    async function applyStatus(data) {", 1)[1].split("    async function showDone", 1)[0]
-    signature = page.split("    function signature(request) {", 1)[1].split("    function saveReview(", 1)[0]
+def test_workspace_recommendation_and_stale_trial_state(tmp_path):
     harness = r'''
-const assert = require("node:assert/strict");
-const nodes = {start:{value:0},duration:{value:3}};
+import { recommendTrialWindow } from "./geometry.mjs";
+import { createState, duration, removalTracks, signature } from "./store.mjs";
+const { job, media, review, result } = createState("trial_running");
+job.id = "job";
+media.source = {fps:25,frame_count:500};
+review.selectedIds = ["c1"];
+review.tracks = [{id:"c1",has_mask:true,segments:[[300,500]]}];
+const nodes = {start:{value:"0"},duration:{value:"3"}};
 const $ = id => nodes[id] ||= {classList:{},removeAttribute(){}};
-const source = {fps:25,frame_count:500};
-const duration = () => 20;
-let mask=true; const bboxDrafts={};
-const selectedTracks = () => [{id:"c1",has_mask:mask,segments:[[300,500]]}];
-let currentJobId="job", state="trial_running", latestState, reviewLoaded=false, trial=null;
-let finalPlanReady=false,previewLoading=false,resultRevision=null;
 let events=[];
 const renderActions=()=>{}, renderTargets=()=>{}, renderTimeline=()=>{}, renderOverlays=()=>{};
 const closeStream=()=>events.push("closed"), notify=(text)=>events.push(text), showWarnings=()=>{};
-const loadPreview=async()=>{reviewLoaded=true;events.push("preview");};
-const showDone=async()=>events.push("done"), setMedia=()=>events.push("media"), storageSet=()=>{};
-const reviewRequest=()=>({selected_ids:["c1"],start_seconds:14.5,duration_seconds:3});
+const loadPreview=async()=>{review.loaded=true;events.push("preview");};
+const showDone=async()=>events.push("done"), setMedia=()=>events.push("media");
+const readReviewRequest=()=>({selected_ids:["c1"],start_seconds:14.5,duration_seconds:3});
 '''
     assertions = r'''
-(async()=>{
 recommend();assert.equal(nodes.start.value,"14.5");
-mask=false;nodes.start.value="0";recommend();assert.equal(nodes.start.value,"0");
-bboxDrafts.c1=[1,1,5,5];recommend();assert.equal(nodes.start.value,"14.5");
+review.tracks[0].has_mask=false;nodes.start.value="0";recommend();assert.equal(nodes.start.value,"0");
+review.bboxDrafts.c1=[1,1,5,5];recommend();assert.equal(nodes.start.value,"14.5");
 await applyStatus({id:"other",state:"done"});assert.deepEqual(events,[]);
 await applyStatus({id:"job",state:"preview_ready",trial:{ready:true,request:{selected_ids:["c2"]}}});
-assert.deepEqual(events,["closed","preview"]);assert.equal(trial,null);
+assert.deepEqual(events,["closed","preview"]);assert.equal(job.trial,null);
 events=[];await applyStatus({id:"job",state:"done"});assert.deepEqual(events,["closed","done"]);
 events=[];await applyStatus({id:"job",state:"preview_ready",error:"encode failure"});
-assert.equal(state,"preview_ready");assert.equal(trial,null);assert(events[1].includes("可以重试"));
-})().catch(error=>{console.error(error);process.exitCode=1;});
+assert.equal(job.status,"preview_ready");assert.equal(job.trial,null);assert(events[1].includes("可以重试"));
 '''
-    subprocess.run(["node", "-e", harness + "function signature(request) {" + signature
-                    + "function recommend() {" + recommendation
-                    + "async function applyStatus(data) {" + transition + assertions], check=True)
+    _run_ui_js(tmp_path, harness, _workspace_function("recommend"), _workspace_function("applyStatus"), assertions)
 
 
 def test_review_and_evidence_paths_reject_symlink_escape(client, job_store, tmp_path):
@@ -940,35 +950,32 @@ def test_review_and_evidence_paths_reject_symlink_escape(client, job_store, tmp_
 
 @pytest.mark.skipif(not shutil.which("node"), reason="requires node")
 @pytest.mark.parametrize("confirmed", [False, True])
-def test_restored_edited_trial_still_loads_source_video(confirmed):
-    html = WEB_INDEX.read_text(encoding="utf-8")
-    function = html.split("    async function loadPreview(jobId) {", 1)[1].split("    function closeStream()", 1)[0]
+def test_restored_edited_trial_still_loads_source_video(tmp_path, confirmed):
     harness = r'''
-const assert=require("node:assert/strict");
+import { validBBox } from "./geometry.mjs";
+import { createState, reviewRequest, signature } from "./store.mjs";
+const { job, media, review } = createState("preview_ready");
+job.id = "job";
 const preview={source:{fps:25,width:100,height:100,frame_count:500},original_filename:"clip.mp4",
 tracks:[{id:"c1",bbox:[1,1,50,50],action:"remove",evidence_frame:300}],
 trial:{ready:true,start_seconds:13,request:{selected_ids:["c1"],bbox_overrides:{},start_seconds:12,duration_seconds:3}}};
 const saved={selected_ids:["c1"],bbox_overrides:{c1:[2,2,51,51]},start_seconds:12,duration_seconds:3};
-let source,tracks=[],selectedIds=[],bboxDrafts={},manualTime,reviewLoaded,activeTrackId,reviewRevision,finalPlanReady;
-let segmentDrafts={},protections=[],savedReview=null,undoStack=[];const renderProtections=()=>{};
-let currentJobId="job",state="preview_ready";
 const nodes={};const $=id=>nodes[id]||=({replaceChildren(){}});
-const request=async()=>preview;
-const storageGet=key=>key.includes("review")?JSON.stringify(saved):"13";
-const signature=JSON.stringify,reviewRequest=()=>saved;
-const recommend=()=>{},updateMeta=()=>{},renderTargets=()=>{},renderTimeline=()=>{},renderOverlays=()=>{};
+const api={getPreview:async()=>preview};
+const readReviewRequest=()=>reviewRequest(review,$("start").value,$("duration").value);
+const recommend=()=>{},updateMeta=()=>{},renderTargets=()=>{},renderTimeline=()=>{},renderOverlays=()=>{},renderProtections=()=>{};
 const events=[];const setMedia=(view,at)=>events.push([view,at]);
 '''
-    assertions = r'''
-(async()=>{await loadPreview("job");assert.deepEqual(events,[["source",13]]);assert.deepEqual(bboxDrafts,saved.bbox_overrides);})().catch(error=>{console.error(error);process.exitCode=1;});
-'''
-    if not confirmed:
-        harness += "preview.overrides=saved;"
     if confirmed:
         harness += "preview.confirmed_review={...saved,bbox_overrides:{c1:[3,3,52,52]}};"
-        assertions = assertions.replace("saved.bbox_overrides", "preview.confirmed_review.bbox_overrides")
-    subprocess.run(["node", "-e", harness + "async function loadPreview(jobId) {" + function + assertions], check=True)
-
+    else:
+        harness += "preview.overrides=saved;"
+    assertions = r'''
+await loadPreview("job");
+assert.deepEqual(events,[["source",13]]);
+assert.deepEqual(review.bboxDrafts,(preview.overrides || preview.confirmed_review).bbox_overrides);
+'''
+    _run_ui_js(tmp_path, harness, _workspace_function("loadPreview"), assertions)
 
 @pytest.mark.parametrize("suffix", ["html", "svg"])
 def test_source_media_never_serves_active_document(client, tmp_path, suffix):
@@ -985,35 +992,23 @@ def test_source_media_never_serves_active_document(client, tmp_path, suffix):
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="requires node")
-def test_workspace_media_identity_transitions():
-    html = WEB_INDEX.read_text(encoding="utf-8")
-    pick = html.split("    async function pickFile(file) {", 1)[1].split("    async function submit()", 1)[0]
-    inspect = html.split("    function inspect(id) {", 1)[1].split("    function imageMetrics()", 1)[0]
-    visibility = html.split("    function updateOverlayVisibility() {", 1)[1].split("    function renderOverlays()", 1)[0]
-    declarations = html.split('    const busyStates = ', 1)[1].split('    const evidenceImages', 1)[0]
-    script = r'''
-const assert=require("node:assert/strict");
-const events=[];sourceSupported=false;
-const busy=()=>busyStates.has(state);
+def test_workspace_media_identity_transitions(tmp_path):
+    harness = r'''
+import { busy, createState } from "./store.mjs";
+const { job, media, review } = createState();
+const events=[];
 const renderTargets=()=>{},setMedia=(view,at)=>events.push([view,at]);
 const position=()=>29/25;
 const box={dataset:{trackId:"c1"},hidden:true};const $=()=>({children:[box]});
 '''
     assertions = r'''
-(async()=>{
-await pickFile({name:"other.mp4"});assert.equal(selectedFile,null);
-source={fps:25};tracks=[{id:"c1",evidence_frame:29,segments:[[29,30]]}];
+await pickFile({name:"other.mp4"});assert.equal(job.file,null);
+media.source={fps:25};review.tracks=[{id:"c1",evidence_frame:29,segments:[[29,30]]}];
 inspect("c1");assert.deepEqual(events,[["source",29/25]]);
 updateOverlayVisibility();assert.equal(box.hidden,false);
-})().catch(error=>{console.error(error);process.exitCode=1;});
 '''
-    # Exercise the source-supported branch separately for the seconds/frame round-trip.
-    assertions = assertions.replace('updateOverlayVisibility();', 'sourceSupported=true;updateOverlayVisibility();')
-    subprocess.run(["node", "-e", "const busyStates = " + declarations + script
-                    + "async function pickFile(file) {" + pick
-                    + "function inspect(id) {" + inspect
-                    + "function updateOverlayVisibility() {" + visibility + assertions], check=True)
-
+    _run_ui_js(tmp_path, harness, _workspace_function("pickFile"), _workspace_function("inspect"),
+               _workspace_function("updateOverlayVisibility"), assertions)
 
 def test_early_review_cas_survives_refinement(client, tmp_path, monkeypatch):
     import threading
@@ -1271,29 +1266,30 @@ def test_progress_estimate_requires_comparable_completed_segments(tmp_path, monk
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="requires node")
-def test_native_sse_reconnect_and_missing_job_stop():
-    html = WEB_INDEX.read_text(encoding="utf-8")
-    function = html.split("    function startProgressStream(jobId) {", 1)[1].split("    async function restoreJob()", 1)[0]
+def test_native_sse_reconnect_and_missing_job_stop(tmp_path):
     harness = r'''
-const assert=require("node:assert/strict");
-let stream=null,state="pending",missing=false;const messages=[],snapshots=[];
-class EventSource {constructor(url){this.url=url;this.closed=false;}close(){this.closed=true;}}
-const notify=message=>messages.push(message),applyStatus=data=>snapshots.push(data);
-function closeStream(){if(stream){stream.close();stream=null;}}
-const request=async()=>{if(missing)throw {status:404,message:"missing"};return {id:"job",state:"pending"};};
+import { openProgressStream } from "./api.mjs";
+import { createState } from "./store.mjs";
+const { job } = createState("pending");
+let missing=false;const messages=[],snapshots=[];
+globalThis.EventSource = class {constructor(url){this.url=url;this.closed=false;}close(){this.closed=true;}};
+const notify=message=>messages.push(message),applyStatus=async data=>snapshots.push(data);
+const api={
+    openProgressStream,
+    getJob:async()=>{if(missing)throw {status:404,message:"missing"};return {id:"job",state:"pending"};},
+};
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 '''
     assertions = r'''
-(async()=>{
-startProgressStream("job");const first=stream;
-first.onerror();await settle();assert.equal(first.closed,false);assert.equal(stream,first);
-first.onopen();await settle();assert.equal(snapshots.length,1);
-state="preview_ready";const before=messages.length;first.onerror();assert.equal(messages.length,before);
-state="pending";missing=true;first.onerror();await settle();assert.equal(first.closed,true);assert.equal(stream,null);
-})().catch(error=>{console.error(error);process.exitCode=1;});
+startProgressStream("job");const first=job.stream;
+assert.equal(first.url,"/jobs/job/progress");
+first.onmessage({data:'{"id":"job","progress":0.5}'});assert.equal(snapshots[0].progress,0.5);
+first.onerror();await settle();assert.equal(first.closed,false);assert.equal(job.stream,first);
+first.onopen();await settle();assert.equal(snapshots[1].state,"pending");
+job.status="preview_ready";const before=messages.length;first.onerror();assert.equal(messages.length,before);
+job.status="pending";missing=true;first.onerror();await settle();assert.equal(first.closed,true);assert.equal(job.stream,null);
 '''
-    subprocess.run(["node", "-e", harness + "function startProgressStream(jobId) {" + function + assertions], check=True)
-
+    _run_ui_js(tmp_path, harness, _workspace_function("closeStream"), _workspace_function("startProgressStream"), assertions)
 
 def test_revision_protection_mask_restore_and_result_marks(client, job_store, tmp_path):
     test_client, fake = client
@@ -1366,7 +1362,7 @@ def test_empty_effective_removal_and_invalid_edits_do_not_execute(client, job_st
     assert sorted(path.name for path in directory.iterdir()) == ["keep.txt"]
 
 
-def test_editor_seconds_roundtrip_preserves_frame_boundaries():
+def test_editor_seconds_roundtrip_preserves_frame_boundaries(tmp_path):
     from types import SimpleNamespace
 
     from videowipe.server.review import seconds_to_frames
@@ -1375,14 +1371,16 @@ def test_editor_seconds_roundtrip_preserves_frame_boundaries():
         for first in range(999):
             assert seconds_to_frames(first/fps, (first+1)/fps, source) == (first, first+1)
         assert seconds_to_frames(1.25/fps, 4.75/fps, source) == (1, 5)
-    if shutil.which('node'):
-        html = WEB_INDEX.read_text(encoding="utf-8")
-        function = html.split('    function parseIntervals(text) {', 1)[1].split('    function edited()', 1)[0]
-        code = 'const assert=require("node:assert/strict");let source={fps:25,frame_count:1000};const duration=()=>source.frame_count/source.fps;'
-        code += 'function parseIntervals(text) {' + function
-        code += 'for(const fps of [25,29.97,30000/1001]){source.fps=fps;for(let n=0;n<999;n++)assert.deepEqual(parseIntervals(`${n/fps}, ${(n+1)/fps}`),[[n,n+1]]);}'
-        subprocess.run(['node', '-e', code], check=True)
-
+    if shutil.which("node"):
+        _run_ui_js(tmp_path, r'''
+import { parseIntervals } from "./geometry.mjs";
+for (const fps of [25,29.97,30000/1001]) {
+    const source = {fps, frame_count:1000};
+    for (let n=0; n<999; n++) {
+        assert.deepEqual(parseIntervals(`${n/fps}, ${(n+1)/fps}`, source), [[n,n+1]]);
+    }
+}
+''')
 
 def test_interrupted_trial_retry_keeps_latest_interval_and_never_exports_full(client, job_store, tmp_path, monkeypatch):
     test_client, _ = client
