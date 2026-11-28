@@ -6,8 +6,9 @@
 
 The SDK, CLI, and local web app share the cleanup pipeline. Local imports
 can defer dependencies until a request runs, so an import smoke test alone
-can miss a cycle. The web adapter also reads private engine state, which
-couples changes in the engine to HTTP handlers.
+can miss a cycle. Explicit engine interfaces let HTTP handlers request
+review refinement, crop bands, and runtime identity without knowing how
+the engine stores its state.
 
 ## Decision
 
@@ -18,14 +19,21 @@ depends on modules that own planning, detection, and execution.
 - `errors` owns SDK exceptions and has no internal imports. `api` owns SDK
   request, result, progress, and cancellation contracts and depends only on
   `errors` internally.
+- `_config` and `_infra` have no internal imports. `_media` owns shared video
+  probing and mask I/O, with internal imports limited to `_config`,
+  `_infra`, and `errors`.
 - `plan` owns the persisted `WipePlan` contract, validation, and deterministic
-  mask projection. Its target internal dependency is `errors`. `planning`
+  mask projection. It also imports only `_config`, `_infra`, and `errors`. `planning`
   owns Clean Planning and the Clean Plan Draft, using detection evidence to
   produce a plan.
-- `detect` owns detection and mask evidence. `models` owns neural-network
+- `detection` owns detection and mask evidence. `detect` preserves its public
+  import surface. `models` owns neural-network
   definitions. `backends` loads inference runtimes. `inpainters` consumes plans
   through their execution masks and owns inpainting and prediction caching.
-- `engine` owns SDK orchestration. `tasks` runs video-processing jobs.
+- `engine` owns SDK orchestration and assembles jobs for the inpainters.
+  `WipeEngine.run()` and the legacy `process()` API share `_execute()`,
+  with per-request progress, cancellation, warnings, and artifact tracking.
+  The former `tasks` package has been removed.
   `cli`, `propainter_wipe`, and `server` own their respective user-facing
   entry points. The web adapter uses explicit engine interfaces.
 
@@ -50,7 +58,7 @@ through the refactor.
 ## Consequences
 
 Changes that introduce a reverse dependency must go through the owning
-module's interface. The single current import cycle remains visible until
-Phase 3. AST checks cover static imports and recognizable calls and member
-access. Runtime behavior and format compatibility are covered by the
-functional suite.
+module's interface. AST checks enforce an acyclic package graph and reject
+server imports from inpainters and access to private engine members.
+They cover static imports and recognizable calls and member access.
+The functional suite covers runtime behavior and format compatibility.

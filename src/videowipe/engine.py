@@ -1,7 +1,6 @@
 """WipeEngine and convenience functions."""
 from __future__ import annotations
 
-import hashlib
 import importlib
 import json
 import logging
@@ -10,15 +9,16 @@ import platform
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from functools import cache
-from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
-from videowipe._config import DEFAULT_FEATHER_RADIUS, STTN_INPUT_SIZE
+from videowipe._config import DEFAULT_FEATHER_RADIUS
+from videowipe._media import read_frame_info, read_mask, validate_mask_shape
 from videowipe.api import (
     CancellationToken,
     ProgressCallback,
@@ -33,7 +33,8 @@ from videowipe.errors import (
     ProcessingError,
     WipeError,
 )
-from videowipe.inpainters import InpaintJob, get_registry
+from videowipe.inpainters import Inpainter, InpaintJob, get_registry
+from videowipe.inpainters.sttn import compute_inpaint_bands
 from videowipe.plan import (
     WipePlan,
     compute_source,
@@ -44,32 +45,17 @@ from videowipe.plan import (
     validate_plan,
 )
 from videowipe.planning import (
-    build_recognizer,
-)
-from videowipe.planning import (
     finalize as finalize_clean_plan,
 )
 from videowipe.planning import (
     prepare as prepare_clean_plan,
 )
-from videowipe.tasks.base import (
-    BaseTask,
-    read_frame_info,
-    read_mask,
-    validate_mask_shape,
-)
-from videowipe.tasks.detext import DetextTask
 from videowipe.weights import ensure_onnx_weights, ensure_weight
 
 if TYPE_CHECKING:
     from videowipe.detection.dbnet import TextDetector
 
 logger = logging.getLogger(__name__)
-
-_TASK_CLASSES = {
-    "detext": DetextTask,
-    "clean": DetextTask,
-}
 
 _DEFAULT_WEIGHTS_PTH = {
     "detext": "detext_trial.pth",
@@ -102,13 +88,46 @@ class _ProgressCallbackError(Exception):
         self.cause = cause
 
 
+@dataclass
+class _ExecutionContext:
+    cancellation: CancellationToken | None = None
+    on_progress: ProgressCallback | None = None
+    legacy_progress: Callable[[int, int], None] | None = None
+    warnings: list[str] = field(default_factory=list)
+    artifacts: dict[str, None] = field(default_factory=dict)
+
+    def check_cancelled(self) -> None:
+        if self.cancellation is not None:
+            self.cancellation.raise_if_cancelled()
+
+    def emit(self, event: ProgressEvent, *, check_after: bool = True) -> None:
+        self.check_cancelled()
+        if self.on_progress is not None:
+            try:
+                self.on_progress(event)
+            except Exception as exc:
+                raise _ProgressCallbackError(exc) from exc
+        if check_after:
+            self.check_cancelled()
+
+    def phase_progress(self, phase: str, done: int, total: int, message: str | None = None) -> None:
+        self.emit(ProgressEvent(phase, done, total, message))
+
+    def inpaint_progress(self, done: int, total: int) -> None:
+        self.phase_progress("inpaint", done, total)
+
+    def record_artifacts(self, *paths: str) -> None:
+        for path in paths:
+            self.artifacts[path] = None
+
+
 class WipeEngine:
     """Reusable engine for video inpainting tasks.
 
-    Create one engine, call process() for each video, then cleanup().
+    Create one engine, call run() for each video, then cleanup().
 
     Args:
-        task: Task type, currently "detext".
+        task: Task type, "detext" or "clean".
         weight: Path to model weight file (.pth for PyTorch, .onnx for ONNX).
             For STTN, None auto-resolves the default weights. Custom adapters
             receive None in their ``load()`` method when no weight is set.
@@ -149,8 +168,8 @@ class WipeEngine:
         detect_mode: str = "balanced",
         ocr: str = "auto",
     ):
-        if task not in _TASK_CLASSES:
-            raise ValueError(f"Unknown task: {task}. Choose from: {list(_TASK_CLASSES)}")
+        if task not in _DEFAULT_WEIGHTS_PTH:
+            raise ValueError(f"Unknown task: {task}. Choose from: {list(_DEFAULT_WEIGHTS_PTH)}")
 
         self.task = task
         self._weight = weight
@@ -161,21 +180,34 @@ class WipeEngine:
         self._propainter_dir = propainter_dir
         self._detect_mode = detect_mode
         self._ocr = ocr
-        self._task_impl: BaseTask = _TASK_CLASSES[task](gap=gap, dual=dual)
-        if task == "clean":
-            self._task_impl.output_suffix = "clean"
-        # Soft alpha seam at mask boundaries: non-zero by default so the STTN
-        # blend no longer produces a hard rectangle. This is a "finished feel"
-        # default, not a user-facing knob. Set to 0 only for the eval path,
-        # which compares against binary ground-truth masks.
-        self._task_impl.feather_radius = DEFAULT_FEATHER_RADIUS
-        self._model_loaded = False
-        self._active_cancellation: CancellationToken | None = None
-        self._active_progress: ProgressCallback | None = None
+        self._inpainter: Inpainter | None = None
+        self._gap = gap
+        self._dual = dual
+        self._feather_radius = DEFAULT_FEATHER_RADIUS
+        self._output_suffix = "clean" if task == "clean" else "detext"
         self._run_lock = threading.Lock()
-        # Warnings from the most recent process() call (e.g. WipePlan warnings),
-        # surfaced through WipeResult by run(). Reset at the start of process().
-        self._last_warnings: list[str] = []
+
+    @property
+    def feather_radius(self) -> int:
+        """Radius used to soften WipePlan mask edges. Zero keeps a binary edge."""
+        return self._feather_radius
+
+    @feather_radius.setter
+    def feather_radius(self, radius: int) -> None:
+        self._feather_radius = radius
+
+    @staticmethod
+    def inpaint_bands(width: int, height: int, mask: np.ndarray) -> list[tuple[int, int]]:
+        """Return the STTN crop bands for an execution mask."""
+        return compute_inpaint_bands(width, height, mask)
+
+    def _acquire_run_lock(self) -> None:
+        if not self._run_lock.acquire(blocking=False):
+            raise ProcessingError(
+                "This WipeEngine is already processing a request",
+                code="ENGINE_BUSY",
+                retryable=True,
+            )
 
     def __enter__(self) -> WipeEngine:
         return self
@@ -219,44 +251,18 @@ class WipeEngine:
             ) from exc
         if not video_path or not output_dir:
             raise InvalidInputError("video and output_dir must not be empty")
-        if not self._run_lock.acquire(blocking=False):
-            raise ProcessingError(
-                "This WipeEngine is already processing a request",
-                code="ENGINE_BUSY",
-                retryable=True,
-            )
-
-        token = cancellation or CancellationToken()
-        self._active_cancellation = token
-        self._active_progress = on_progress
-        artifact_before = self._artifact_snapshot(output_dir)
-
-        def legacy_progress(completed: int, total: int) -> None:
-            self._emit_progress(ProgressEvent("inpaint", completed, total))
-
+        request = replace(
+            request, video=video_path, output_dir=output_dir, mask=mask_path,
+            targets=targets, regions=regions,
+        )
+        self._acquire_run_lock()
         try:
-            self._emit_progress(ProgressEvent("prepare", 0, 1))
-            output_path = self.process(
-                video=video_path,
-                mask=mask_path,
-                output=output_dir,
-                detector=request.detector,
-                targets=targets,
-                intent=request.intent,
-                agent=request.agent,
-                regions=regions,
-                preview=request.preview,
-                confirm=request.confirm,
-                detect_mode=request.detect_mode,
-                ocr=request.ocr,
-                progress=legacy_progress,
-                plan=request.plan,
-                trial_range=request.trial_range,
-                prediction_cache_dir=request.prediction_cache_dir,
-            )
-            result = self._build_result(request, output_path, artifact_before)
+            ctx = _ExecutionContext(cancellation or CancellationToken(), on_progress)
+            ctx.legacy_progress = ctx.inpaint_progress
+            ctx.emit(ProgressEvent("prepare", 0, 1))
+            result = self._execute(request, ctx)
             # A final notification cannot retroactively cancel a successful run.
-            self._emit_progress(ProgressEvent("complete", 1, 1), check_after=False)
+            ctx.emit(ProgressEvent("complete", 1, 1), check_after=False)
             return result
         except _ProgressCallbackError as exc:
             raise exc.cause  # noqa: B904 - preserve the callback exception's own cause
@@ -281,93 +287,11 @@ class WipeEngine:
             )
             raise ProcessingError(message, code=code, cause=exc) from exc
         finally:
-            self._active_cancellation = None
-            self._active_progress = None
             self._run_lock.release()
 
-    @staticmethod
-    def _artifact_snapshot(output_dir: str) -> dict:
-        snapshot = {}
-        for name in (
-            "auto_mask.png",
-            "clean_candidates.json",
-            "clean_preview.jpg",
-            "clean_preview_source.jpg",
-            "benchmark.json",
-            "wipe_plan.json",
-            "wipe_plan_masks.npz",
-        ):
-            path = os.path.join(output_dir, name)
-            try:
-                stat = os.stat(path)
-            except OSError:
-                continue
-            snapshot[name] = (stat.st_mtime_ns, stat.st_size)
-        return snapshot
-
-    def _build_result(
-        self,
-        request: WipeRequest,
-        output_path: str,
-        artifact_before: dict,
-    ) -> WipeResult:
-        output_dir = os.fspath(request.output_dir)
-        benchmark_path = os.path.join(output_dir, "benchmark.json")
-        benchmark = {}
-        artifact_after = self._artifact_snapshot(output_dir)
-        benchmark_changed = artifact_after.get("benchmark.json") != artifact_before.get(
-            "benchmark.json"
-        )
-        if not request.preview and benchmark_changed:
-            try:
-                with open(benchmark_path, encoding="utf-8") as handle:
-                    benchmark = json.load(handle)
-            except (OSError, ValueError):
-                benchmark = {}
-
-        artifacts = []
-        for name, signature in artifact_after.items():
-            if request.preview and name == "benchmark.json":
-                continue
-            if signature == artifact_before.get(name):
-                continue
-            path = os.path.join(output_dir, name)
-            artifacts.append(path)
-        if os.path.isfile(output_path) and output_path not in artifacts:
-            artifacts.append(output_path)
-
-        timings = benchmark.get("timing", {})
-        if not isinstance(timings, dict):
-            timings = {}
-        return WipeResult(
-            output_path=output_path,
-            backend=benchmark.get("backend"),
-            mask_source="manual" if request.mask is not None else "auto",
-            artifacts=tuple(artifacts),
-            timings=dict(timings),
-            warnings=tuple(self._last_warnings),
-            preview=request.preview,
-        )
-
-    def _check_cancelled(self) -> None:
-        if self._active_cancellation is not None:
-            self._active_cancellation.raise_if_cancelled()
-
-    def _emit_progress(
-        self, event: ProgressEvent, *, check_after: bool = True,
-    ) -> None:
-        self._check_cancelled()
-        if self._active_progress is not None:
-            try:
-                self._active_progress(event)
-            except Exception as exc:
-                raise _ProgressCallbackError(exc) from exc
-        if check_after:
-            self._check_cancelled()
-
-    def _ensure_model(self):
-        if self._model_loaded:
-            return
+    def _ensure_model(self) -> Inpainter:
+        if self._inpainter is not None:
+            return self._inpainter
         weight_path = self._weight
         if self._model == "sttn":
             if weight_path is None:
@@ -408,16 +332,15 @@ class WipeEngine:
                 f"The {self._model} backend could not load its runtime dependency",
                 cause=exc,
             ) from exc
-        self._task_impl.inpainter = inpainter
-        self._task_impl.backend = getattr(inpainter, "backend", inpainter)
-        self._model_loaded = True
+        self._inpainter = inpainter
+        return inpainter
 
     def _resolve_file_inpainter(self):
         """Return a file-based Inpainter for this run, or None for frame-based.
 
         File-based inpainters (external command, ProPainter) consume a video
         file and a mask file path rather than an in-memory frame stream, and
-        share the mask-path preparation + benchmark path in process().
+        share mask preparation and benchmarking with frame-based inpainters.
         """
         if self._external_command:
             return get_registry().create(
@@ -454,11 +377,30 @@ class WipeEngine:
             trial_range: Optional half-open source-frame interval. STTN emits
                 original-above/cleaned-below comparison using full-run context.
         """
-        self._check_cancelled()
-        video = os.fspath(video)
-        output = os.fspath(output)
-        if mask is not None:
-            mask = os.fspath(mask)
+        request = WipeRequest(
+            video=video, mask=mask, output_dir=output, detector=detector,
+            targets=targets if targets is not None else (), intent=intent, agent=agent,
+            regions=regions if regions is not None else (),
+            preview=preview, confirm=confirm, detect_mode=detect_mode, ocr=ocr,
+            plan=plan, trial_range=trial_range, prediction_cache_dir=prediction_cache_dir,
+        )
+        self._acquire_run_lock()
+        try:
+            return self._execute(request, _ExecutionContext(legacy_progress=progress)).output_path
+        finally:
+            self._run_lock.release()
+
+    def _execute(self, request: WipeRequest, ctx: _ExecutionContext) -> WipeResult:
+        ctx.check_cancelled()
+        video = os.fspath(request.video)
+        output = os.fspath(request.output_dir)
+        mask = os.fspath(request.mask) if request.mask is not None else None
+        plan = request.plan
+        preview = request.preview
+        feather_radius = self.feather_radius
+        prediction_cache_dir = request.prediction_cache_dir
+        trial_range = request.trial_range
+
         if mask is not None and plan is not None:
             raise InvalidInputError("mask and plan are mutually exclusive")
         if plan is not None and self.task != "clean":
@@ -474,75 +416,67 @@ class WipeEngine:
                 raise InvalidInputError("trial_range must be integer frames [start, end), 0 <= start < end")
             if self._model != "sttn" or self._external_command or preview:
                 raise InvalidInputError("trial_range requires STTN execution, not detection preview")
-        self._last_warnings = []
-        self._active_plan: WipePlan | None = None
+
+        wipe_plan = None
         frame_mask = None
         os.makedirs(output, exist_ok=True)
-        bm: dict = {"video_path": video, "timing": {}}
-        bm["mask_source"] = "manual" if mask is not None else "auto"
+        mask_source = "manual" if mask is not None else "auto"
+        bm: dict = {"video_path": video, "timing": {}, "mask_source": mask_source}
         t_total_start = time.monotonic()
 
         if mask is not None:
             mask_arr = read_mask(mask)
+            mask_path = mask
         else:
-            det = detector or self._detector
+            detector = request.detector or self._detector
             t_detect_start = time.monotonic()
+            mask_path = os.path.join(output, "auto_mask.png")
             if self.task == "clean":
-                wipe_plan = self._resolve_clean_plan(
-                    plan, video, det, targets, intent, agent, regions,
-                    detect_mode, ocr, output, confirm,
-                )
-                self._last_warnings = list(wipe_plan.warnings)
-                self._active_plan = wipe_plan
-                mask_arr, frame_mask = execution_masks(
-                    wipe_plan, self._task_impl.feather_radius
-                )
-                auto_mask_path = os.path.join(output, "auto_mask.png")
-                if not cv2.imwrite(
-                    auto_mask_path, (mask_arr * 255).astype(np.uint8),
-                ):
-                    raise OSError(f"Failed to write image: {auto_mask_path}")
+                wipe_plan = self._resolve_clean_plan(request, video, detector, output, ctx)
+                ctx.warnings.extend(wipe_plan.warnings)
+                mask_arr, frame_mask = execution_masks(wipe_plan, feather_radius)
+                self._write_auto_mask(mask_path, mask_arr, ctx, required=True)
                 if plan is None:
-                    self._emit_progress(ProgressEvent("persist", 1, 1))
-                if preview:
-                    self._check_cancelled()
-                    logger.info("Preview saved to %s", output)
-                    return output
+                    ctx.emit(ProgressEvent("persist", 1, 1))
             else:
                 from videowipe.detection.dbnet import detect_subtitle_mask
-                mask_arr = detect_subtitle_mask(video, detector=det)
-                # Save auto-detected mask for inspection
-                cv2.imwrite(
-                    os.path.join(output, "auto_mask.png"),
-                    (mask_arr * 255).astype(np.uint8),
-                )
+
+                mask_arr = detect_subtitle_mask(video, detector=detector)
+                self._write_auto_mask(mask_path, mask_arr, ctx, required=False)
             bm["timing"]["detection_s"] = round(time.monotonic() - t_detect_start, 3)
 
-        self._check_cancelled()
-
+        ctx.check_cancelled()
         if preview:
-            self._check_cancelled()
             logger.info("Preview saved to %s", output)
-            return output
+            return WipeResult(
+                output, None, mask_source, artifacts=tuple(ctx.artifacts),
+                warnings=tuple(ctx.warnings), preview=True,
+            )
 
-        # A fresh plan must be executable before any backend loads: it needs at
-        # least one remove track and a precise mask on each (an all-keep plan
-        # from `confirm none`, or a metadata-only plan, stops here without
-        # loading the model).
-        if self._active_plan is not None:
-            validate_plan(self._active_plan, require_remove=True)
+        # Validate the plan before loading a backend, including an all-keep
+        # plan produced by `confirm none`.
+        if wipe_plan is not None:
+            validate_plan(wipe_plan, require_remove=True)
             if not np.any(mask_arr):
                 raise InvalidInputError("没有需要处理的区域")
 
-        # Resolve mask file path for external command or normal pipeline
-        mask_path_saved = mask if mask is not None else os.path.join(output, "auto_mask.png")
-
+        job = InpaintJob(
+            video_path=video,
+            mask=mask_arr,
+            mask_path=mask_path,
+            output_dir=output,
+            fps=0.0,
+            frame_count=0,
+            width=0,
+            height=0,
+            progress=ctx.legacy_progress,
+        )
         file_inpainter = self._resolve_file_inpainter()
         if file_inpainter is not None:
-            self._check_cancelled()
-            if self._active_plan is not None and any(t.action == "protect" for t in self._active_plan.tracks):
+            ctx.check_cancelled()
+            if wipe_plan is not None and any(t.action == "protect" for t in wipe_plan.tracks):
                 raise InvalidInputError("protect WipePlan v2 is not supported by file-based backends")
-            if self._active_plan is not None and is_temporal(self._active_plan):
+            if wipe_plan is not None and is_temporal(wipe_plan):
                 raise InvalidInputError(
                     "temporal WipePlan (per-frame segments) is not supported by "
                     "file-based backends; a static mask cannot honor time ranges"
@@ -551,93 +485,102 @@ class WipeEngine:
             if self._external_command:
                 bm["external_command"] = self._external_command
             t_ext_start = time.monotonic()
-            ext_job = InpaintJob(
-                video_path=video,
-                mask=mask_arr,
-                mask_path=mask_path_saved,
-                output_dir=output,
-                fps=0.0,
-                frame_count=0,
-                width=0,
-                height=0,
-                progress=progress,
-            )
-            out_path = file_inpainter.inpaint(ext_job).output_path
-            self._check_cancelled()
+            out_path = file_inpainter.inpaint(job).output_path
+            ctx.check_cancelled()
             bm["timing"]["external_s"] = round(time.monotonic() - t_ext_start, 3)
             bm["backend"] = file_inpainter.name
-            bm["output_path"] = out_path
-            bm["error"] = None
-            bm["timing"]["total_s"] = round(time.monotonic() - t_total_start, 3)
-            try:
-                with open(os.path.join(output, "benchmark.json"), "w", encoding="utf-8") as fh:
-                    json.dump(bm, fh, indent=2)
-            except OSError:
-                pass
-            return out_path
+            self._write_benchmark(bm, output, t_total_start, out_path, None, ctx)
+        else:
+            job.dual = self._dual or trial_range is not None
+            job.gap = self._gap
+            job.output_suffix = self._output_suffix
+            job.metrics = bm["timing"]
+            job.feather_radius = feather_radius
+            job.frame_mask = frame_mask
+            job.trial_range = trial_range
+            job.prediction_cache_dir = prediction_cache_dir
+            if ctx.on_progress is not None:
+                job.phase_progress = ctx.phase_progress
+            out_path = self._inpaint_frames(job, bm, t_total_start, ctx)
 
+        if os.path.isfile(out_path):
+            ctx.record_artifacts(out_path)
+        return WipeResult(
+            output_path=out_path,
+            backend=bm["backend"],
+            mask_source=mask_source,
+            artifacts=tuple(ctx.artifacts),
+            timings=dict(bm["timing"]),
+            warnings=tuple(ctx.warnings),
+        )
+
+    def _inpaint_frames(
+        self, job: InpaintJob, bm: dict, started: float, ctx: _ExecutionContext,
+    ) -> str:
         t_model_start = time.monotonic()
-        self._check_cancelled()
-        self._ensure_model()
-        self._check_cancelled()
+        ctx.check_cancelled()
+        inpainter = self._ensure_model()
+        ctx.check_cancelled()
         bm["timing"]["model_load_s"] = round(time.monotonic() - t_model_start, 3)
-        bm["backend"] = type(self._task_impl.backend).__name__
+        bm["backend"] = type(getattr(inpainter, "backend", inpainter)).__name__
 
-        reader = None
-        out_path = ""
-        bm_error = None
+        out_path = None
+        error = None
         try:
-            reader, frame_info = read_frame_info(video)
-            bm.update({
-                "width": frame_info["W_ori"],
-                "height": frame_info["H_ori"],
-                "frame_count": frame_info["len"],
-                "fps": round(frame_info["fps"], 2),
-            })
-            if trial_range is not None:
-                if trial_range[1] > frame_info["len"]:
+            job.reader, frame_info = read_frame_info(job.video_path)
+            job.width = frame_info["W_ori"]
+            job.height = frame_info["H_ori"]
+            job.frame_count = frame_info["len"]
+            job.fps = frame_info["fps"]
+            bm.update(
+                width=job.width, height=job.height,
+                frame_count=job.frame_count, fps=round(job.fps, 2),
+            )
+            if job.trial_range is not None:
+                if job.trial_range[1] > job.frame_count:
                     raise InvalidInputError("trial_range exceeds the source video")
-                bm["trial_range"] = list(trial_range)
-            validate_mask_shape(mask_arr, frame_info)
-            mask_pixels = float(np.sum(mask_arr > 0))
-            total_pixels = frame_info["H_ori"] * frame_info["W_ori"]
+                bm["trial_range"] = list(job.trial_range)
+            validate_mask_shape(job.mask, frame_info)
+            mask_pixels = float(np.sum(job.mask > 0))
+            total_pixels = job.height * job.width
             bm["mask_area_ratio"] = round(mask_pixels / total_pixels, 6) if total_pixels else 0.0
-            self._task_impl._bm = bm
-            self._task_impl.mask_path = mask_path_saved
-            process_kwargs = {"video_path": video}
-            if self._active_progress is not None:
-                process_kwargs["phase_progress"] = lambda phase, done, total, message=None: self._emit_progress(
-                    ProgressEvent(phase, done, total, message))
-            if prediction_cache_dir is not None:
-                process_kwargs["prediction_cache_dir"] = prediction_cache_dir
-            if trial_range is not None:
-                process_kwargs["trial_range"] = trial_range
-            if progress is not None:
-                process_kwargs["progress"] = progress
-            if frame_mask is not None:
-                process_kwargs["frame_mask"] = frame_mask
-            out_path = self._task_impl.process_video(
-                reader, frame_info, mask_arr, output, **process_kwargs
-            )
-            bm["backend"] = getattr(
-                self._task_impl, "backend_label", bm["backend"]
-            )
-            self._check_cancelled()
+            outcome = inpainter.inpaint(job)
+            out_path = outcome.output_path
+            bm["backend"] = outcome.backend
+            ctx.check_cancelled()
+            return out_path
         except Exception as exc:
-            bm_error = str(exc)
+            error = str(exc)
             raise
         finally:
-            if reader is not None:
-                reader.release()
-            bm["timing"]["total_s"] = round(time.monotonic() - t_total_start, 3)
-            bm["output_path"] = out_path or None
-            bm["error"] = bm_error
-            try:
-                with open(os.path.join(output, "benchmark.json"), "w", encoding="utf-8") as fh:
-                    json.dump(bm, fh, indent=2)
-            except OSError:
-                pass
-        return out_path
+            if job.reader is not None:
+                job.reader.release()
+            self._write_benchmark(bm, job.output_dir, started, out_path, error, ctx)
+
+    @staticmethod
+    def _write_auto_mask(
+        path: str, mask: np.ndarray, ctx: _ExecutionContext, *, required: bool,
+    ) -> None:
+        if cv2.imwrite(path, (mask * 255).astype(np.uint8)):
+            ctx.record_artifacts(path)
+        elif required:
+            raise OSError(f"Failed to write image: {path}")
+
+    @staticmethod
+    def _write_benchmark(
+        bm: dict, output: str, started: float, out_path: str | None, error: str | None,
+        ctx: _ExecutionContext,
+    ) -> None:
+        bm["timing"]["total_s"] = round(time.monotonic() - started, 3)
+        bm["output_path"] = out_path or None
+        bm["error"] = error
+        path = os.path.join(output, "benchmark.json")
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(bm, fh, indent=2)
+        except OSError:
+            return
+        ctx.record_artifacts(path)
 
     def cleanup(self):
         """Release model and GPU memory."""
@@ -648,16 +591,11 @@ class WipeEngine:
                 retryable=True,
             )
         try:
-            if not self._external_command:
-                self._task_impl.cleanup()
-            self._model_loaded = False
+            if self._inpainter is not None:
+                self._inpainter.cleanup()
+                self._inpainter = None
         finally:
             self._run_lock.release()
-
-    @staticmethod
-    def _build_recognizer(ocr_mode: str):
-        """Compatibility hook; Clean Planning owns OCR construction."""
-        return build_recognizer(ocr_mode)
 
     @staticmethod
     def _confirm_candidates(candidates, selected):
@@ -680,19 +618,6 @@ class WipeEngine:
             return []
         wanted = {item.strip() for item in answer.split(",") if item.strip()}
         return [candidate for candidate in candidates if candidate.id in wanted]
-
-    @staticmethod
-    def _select_candidates_with_agent(agent, candidates, intent):
-        """Compatibility hook for custom agent-selection adapters."""
-        from videowipe.agent import select_with_agent
-
-        selected_ids = select_with_agent(agent, candidates, intent)
-        if selected_ids is None:
-            return None
-        id_set = set(selected_ids)
-        return [candidate for candidate in candidates if candidate.id in id_set]
-
-    # ── WipePlan: detection, construction, execution glue ────────────────────
 
     def plan(
         self,
@@ -742,22 +667,14 @@ class WipeEngine:
             ) from exc
         if not video_path or not output_dir:
             raise InvalidInputError("video and output_dir must not be empty")
-        if not self._run_lock.acquire(blocking=False):
-            raise ProcessingError(
-                "This WipeEngine is already processing a request",
-                code="ENGINE_BUSY",
-                retryable=True,
-            )
-
-        self._active_cancellation = cancellation or CancellationToken()
-        self._active_progress = on_progress
+        request = replace(request, targets=targets, regions=regions)
+        ctx = _ExecutionContext(cancellation or CancellationToken(), on_progress)
+        self._acquire_run_lock()
         try:
-            self._emit_progress(ProgressEvent("prepare", 0, 1))
+            ctx.emit(ProgressEvent("prepare", 0, 1))
             os.makedirs(output_dir, exist_ok=True)
             draft = self._prepare_clean_draft(
-                video_path, request.detector or self._detector, targets,
-                request.intent, request.agent, regions, request.detect_mode,
-                request.ocr, output_dir, request.confirm,
+                request, video_path, request.detector or self._detector, output_dir, ctx,
             )
             if on_candidates is not None:
                 coarse = finalize_clean_plan(draft, refine=False)
@@ -765,129 +682,89 @@ class WipeEngine:
                 snapshot = draft.review_snapshot(output_dir)
                 snapshot["default_selected_ids"] = sorted(track.id for track in coarse.remove_tracks)
                 on_candidates(snapshot)
-            wipe_plan = self._finalize_clean_draft(draft)
-            self._emit_progress(ProgressEvent("persist", 0, 1))
+            wipe_plan = self._finalize_clean_draft(draft, ctx)
+            ctx.emit(ProgressEvent("persist", 0, 1))
             if on_candidates is not None:
                 draft.save_refinement_evidence(output_dir)
             self._write_clean_artifacts(
-                draft, {track.id for track in wipe_plan.remove_tracks}, output_dir,
+                draft, {track.id for track in wipe_plan.remove_tracks}, output_dir, ctx,
             )
             save_wipe_plan(wipe_plan, output_dir)
-            mask_arr, _ = execution_masks(
-                wipe_plan, self._task_impl.feather_radius
-            )
-            auto_mask_path = os.path.join(output_dir, "auto_mask.png")
-            if not cv2.imwrite(
-                auto_mask_path, (mask_arr * 255).astype(np.uint8),
-            ):
-                raise OSError(f"Failed to write image: {auto_mask_path}")
-            self._emit_progress(ProgressEvent("persist", 1, 1))
-            self._emit_progress(ProgressEvent("complete", 1, 1))
+            mask_arr, _ = execution_masks(wipe_plan, self.feather_radius)
+            self._write_auto_mask(os.path.join(output_dir, "auto_mask.png"), mask_arr, ctx, required=True)
+            ctx.emit(ProgressEvent("persist", 1, 1))
+            ctx.emit(ProgressEvent("complete", 1, 1))
             return wipe_plan
         except _ProgressCallbackError as exc:
             raise exc.cause  # noqa: B904 - preserve the callback exception's own cause
         finally:
-            self._active_cancellation = None
-            self._active_progress = None
             self._run_lock.release()
 
-    def _refine_review(self, video, machine_plan, reviewed_plan, evidence_path,
-                       on_progress=None, cancellation=None, output_dir=None):
-        """Local web adapter; all detector work uses the engine execution lock."""
+    def refine_review(
+        self, video, machine_plan, reviewed_plan, evidence_path, *,
+        on_progress=None, cancellation=None, output_dir=None,
+    ) -> WipePlan:
+        """Refine a reviewed plan using the stored detection evidence."""
         from videowipe.detection.dbnet import default_detector
         from videowipe.planning import refine_review
 
-        if not self._run_lock.acquire(blocking=False):
-            raise ProcessingError("This WipeEngine is already processing a request",
-                                  code="ENGINE_BUSY", retryable=True)
-        self._active_cancellation = cancellation
-        self._active_progress = on_progress
+        ctx = _ExecutionContext(cancellation, on_progress)
+        self._acquire_run_lock()
         try:
-            self._check_cancelled()
+            ctx.check_cancelled()
             if self._detector is None:
                 self._detector = default_detector()
-            detector = self._detector
             return refine_review(
-                video, machine_plan, reviewed_plan, evidence_path, detector,
-                progress=lambda done, total: self._emit_progress(
-                    ProgressEvent("refine", done, total)),
-                check_cancelled=self._check_cancelled,
+                video, machine_plan, reviewed_plan, evidence_path, self._detector,
+                progress=lambda done, total: ctx.phase_progress("refine", done, total),
+                check_cancelled=ctx.check_cancelled,
                 output_dir=output_dir,
             )
         except _ProgressCallbackError as exc:
             raise exc.cause  # noqa: B904 - preserve the callback exception's own cause
         finally:
-            self._active_cancellation = None
-            self._active_progress = None
             self._run_lock.release()
 
-    def _trial_identity(self):
-        """Resolve the loaded runtime before the local web cache can be queried."""
-        if not self._run_lock.acquire(blocking=False):
-            raise ProcessingError("This WipeEngine is already processing a request",
-                                  code="ENGINE_BUSY", retryable=True)
+    def runtime_identity(self) -> dict:
+        """Load the STTN runtime if needed and return its cache identity."""
+        self._acquire_run_lock()
         try:
-            self._ensure_model()
-            backend = self._task_impl.backend
-            metadata = backend.benchmark_metadata()
-            root = Path(__file__).parent
-            implementation = hashlib.sha256()
-            for name in ("engine.py", "plan.py", "_config.py", "_infra.py", "backends.py", "tasks/detext.py",
-                         "inpainters/sttn.py", "models/sttn.py"):
-                implementation.update((root / name).read_bytes())
-            return dict(metadata, backend=type(backend).__name__,
-                        precision="float16-autocast" if str(metadata["device"]).startswith("cuda") else "float32",
-                        gap=self._task_impl.gap,
-                        ref_length=self._task_impl.inpainter.ref_length,
-                        neighbor_stride=self._task_impl.inpainter.neighbor_stride,
-                        feather=self._task_impl.feather_radius,
-                        input_size=list(STTN_INPUT_SIZE),
-                        encoding=["libx264", "18", "medium", "yuv420p", "aac", "+faststart", "dual"],
-                        implementation_sha256=implementation.hexdigest())
+            inpainter = self._ensure_model()
+            identity = getattr(inpainter, "runtime_identity", None)
+            if identity is None:
+                raise InvalidInputError("runtime_identity requires an STTN runtime")
+            return identity(gap=self._gap, feather_radius=self.feather_radius)
         finally:
             self._run_lock.release()
 
-    def _resolve_clean_plan(
-        self, plan, video, detector, targets, intent, agent, regions,
-        detect_mode, ocr, output, confirm,
-    ) -> WipePlan:
+    def _resolve_clean_plan(self, request, video, detector, output, ctx: _ExecutionContext) -> WipePlan:
         """Return an explicit plan or adapt Clean Planning for a fresh run."""
-        if plan is not None:
-            return self._resolve_plan_argument(plan, video)
-        draft = self._prepare_clean_draft(
-            video, detector, targets, intent, agent, regions,
-            detect_mode, ocr, output, confirm,
-        )
-        wipe_plan = self._finalize_clean_draft(draft)
-        self._emit_progress(ProgressEvent("persist", 0, 1))
+        if request.plan is not None:
+            return self._resolve_plan_argument(request.plan, video)
+        draft = self._prepare_clean_draft(request, video, detector, output, ctx)
+        wipe_plan = self._finalize_clean_draft(draft, ctx)
+        ctx.emit(ProgressEvent("persist", 0, 1))
         self._write_clean_artifacts(
-            draft, {track.id for track in wipe_plan.remove_tracks}, output,
+            draft, {track.id for track in wipe_plan.remove_tracks}, output, ctx,
         )
-        save_wipe_plan(wipe_plan, output)
+        ctx.record_artifacts(*save_wipe_plan(wipe_plan, output))
         return wipe_plan
 
-    def _prepare_clean_draft(
-        self, video, detector, targets, intent, agent, regions,
-        detect_mode, ocr, output, confirm,
-    ):
+    def _prepare_clean_draft(self, request, video, detector, output, ctx: _ExecutionContext):
         """Adapt progress, confirmation, and preview artifacts around prepare()."""
-        effective_mode = detect_mode or self._detect_mode
-        effective_ocr = ocr or self._ocr
-        self._emit_progress(ProgressEvent("detect", 0, 0))
+        ctx.emit(ProgressEvent("detect", 0, 0))
         draft = prepare_clean_plan(
             video,
             detector=detector,
-            targets=targets or (),
-            intent=intent,
-            agent=agent,
-            regions=regions or (),
-            detect_mode=effective_mode,
-            ocr=effective_ocr,
-            recognizer_builder=self._build_recognizer,
-            agent_selector=self._select_candidates_with_agent,
+            targets=request.targets,
+            intent=request.intent,
+            agent=request.agent,
+            regions=request.regions,
+            detect_mode=request.detect_mode or self._detect_mode,
+            ocr=request.ocr or self._ocr,
         )
-        self._write_clean_artifacts(draft, draft.proposed_remove_ids, output)
-        if confirm:
+        self._write_clean_artifacts(draft, draft.proposed_remove_ids, output, ctx)
+        if request.confirm:
             selected = self._confirm_candidates(
                 draft.candidates,
                 [
@@ -896,32 +773,35 @@ class WipeEngine:
                 ],
             )
             draft = draft.with_remove_ids(candidate.id for candidate in selected)
-            self._write_clean_artifacts(draft, draft.proposed_remove_ids, output)
-        self._emit_progress(ProgressEvent("detect", 1, 1))
+            self._write_clean_artifacts(draft, draft.proposed_remove_ids, output, ctx)
+        ctx.emit(ProgressEvent("detect", 1, 1))
         return draft
 
-    def _finalize_clean_draft(self, draft) -> WipePlan:
+    @staticmethod
+    def _finalize_clean_draft(draft, ctx: _ExecutionContext) -> WipePlan:
         return finalize_clean_plan(
             draft,
-            progress=lambda done, total: self._emit_progress(
-                ProgressEvent("refine", done, total)
-            ),
-            check_cancelled=self._check_cancelled,
+            progress=lambda done, total: ctx.phase_progress("refine", done, total),
+            check_cancelled=ctx.check_cancelled,
         )
 
     @staticmethod
-    def _write_clean_artifacts(draft, selected_ids, output):
+    def _write_clean_artifacts(draft, selected_ids, output, ctx: _ExecutionContext) -> None:
         from videowipe.detection.artifacts import write_clean_artifacts
 
         candidates = list(draft.candidates)
-        write_clean_artifacts(
+        preview_frame = draft.preview_frame
+        paths = write_clean_artifacts(
             SimpleNamespace(
                 candidates=candidates,
-                preview_frame=draft.preview_frame,
+                preview_frame=preview_frame,
             ),
             [candidate for candidate in candidates if candidate.id in selected_ids],
             output,
         )
+        ctx.record_artifacts(paths["candidates"])
+        if preview_frame is not None:
+            ctx.record_artifacts(paths["preview"], paths["editable_preview"])
 
     @staticmethod
     def _resolve_plan_argument(plan, video) -> WipePlan:

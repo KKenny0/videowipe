@@ -21,7 +21,7 @@ def main():
     path = Path('result/local-subtitle-tightening/english1/final-plan/wipe_plan.json')
     plan = load_wipe_plan(str(path))
     static, alpha = execution_masks(plan, 4)
-    modes = sttn.get_inpaint_mode(480, int(852*3/16), static)
+    modes = sttn.compute_inpaint_bands(852, 480, static)
     assert len(modes) == 1
     top, bottom = modes[0]
     cap = cv2.VideoCapture('input/detext_examples/english1.mp4')
@@ -36,8 +36,8 @@ def main():
         engine._ensure_model()
         predictions = sttn._process_segment(
             [cv2.resize(f[top:bottom], (640,120)).astype(np.float32) for f in frames],
-            engine._task_impl.inpainter.backend, 640, 120, 5, 5)
-        runtime = engine._task_impl.inpainter.backend.benchmark_metadata()
+            engine._inpainter.backend, 640, 120, 5, 5)
+        runtime = engine._inpainter.backend.benchmark_metadata()
     source = frames[2]
     prediction = cv2.cvtColor(cv2.resize(predictions[2], (852,bottom-top)), cv2.COLOR_RGB2BGR)
     mask = np.squeeze(alpha(152))[:, :, None]

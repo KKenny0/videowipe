@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from videowipe import WipeEngine
+from videowipe._config import STTN_BAND_RATIO
 from videowipe.inpainters import sttn
 
 
@@ -34,7 +35,7 @@ def main():
     reports = []
     with WipeEngine(task='clean', device='mps') as engine:
         engine._ensure_model()
-        backend = engine._task_impl.inpainter.backend
+        backend = engine._inpainter.backend
         for sample in ('english1', 'others', 'chinese1'):
             folder = out / sample
             folder.mkdir(exist_ok=True)
@@ -46,7 +47,7 @@ def main():
                 assert ok
                 if index >= 100:
                     y = int(frame.shape[0] * .2)
-                    height = int(frame.shape[1] * 3 / 16)
+                    height = int(frame.shape[1] * STTN_BAND_RATIO)
                     truth.append(cv2.resize(frame[y:y+height], (640, 120)))
             cap.release()
             truth = np.asarray(truth)

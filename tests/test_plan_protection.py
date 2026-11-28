@@ -95,6 +95,7 @@ def test_file_backends_reject_protection_before_loading(tmp_path, monkeypatch):
     import cv2
 
     from videowipe import WipeEngine, WipeRequest
+    from videowipe.external import ExternalInpainter
     from videowipe.plan import compute_source
     video = tmp_path / 'source.mp4'
     writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'mp4v'), 10, (48, 32))
@@ -104,6 +105,7 @@ def test_file_backends_reject_protection_before_loading(tmp_path, monkeypatch):
     plan = protected_plan()
     plan.source = compute_source(str(video))
     path, _ = save_wipe_plan(plan, str(tmp_path / 'plan'))
+    monkeypatch.setattr(ExternalInpainter, 'inpaint', lambda *args: pytest.fail('must reject before backend execution'))
     for options in ({'external_command': 'unused'}, {'model': 'propainter'}):
         with WipeEngine(task='clean', **options) as engine:
             monkeypatch.setattr(engine, '_ensure_model', lambda: pytest.fail('must reject before model load'))

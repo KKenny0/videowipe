@@ -3,6 +3,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import sys
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ import pytest
 import videowipe
 from videowipe import agent as agent_module
 from videowipe import cli
+from videowipe._media import ffprobe_video_stream, read_mask, validate_mask_shape
 from videowipe.backends import ONNXBackend, _detect_backend
 from videowipe.cli import _build_parser
 from videowipe.detect import (
@@ -30,14 +32,14 @@ from videowipe.detect import (
 from videowipe.engine import WipeEngine, remove_text
 from videowipe.external import ExternalInpainter, ExternalModelError, run_external
 from videowipe.inpainters import STTNInpainter, get_registry
-from videowipe.inpainters.base import InpaintJob
+from videowipe.inpainters.base import InpaintJob, InpaintOutcome
 from videowipe.plan import (
     JSON_FILENAME,
     build_wipe_plan,
     compute_source,
     save_wipe_plan,
 )
-from videowipe.tasks.base import BaseTask, read_mask, validate_mask_shape
+from videowipe.planning import build_recognizer
 
 
 def _write_test_video(path, width=96, height=64, frames=4, draw=None):
@@ -122,14 +124,14 @@ def test_gap_defaults_are_25_and_explicit_cli_value_reaches_engine(monkeypatch):
     default_engine = WipeEngine()
     explicit_engine = WipeEngine(gap=17)
     try:
-        assert default_engine._task_impl.gap == 25
-        assert explicit_engine._task_impl.gap == 17
+        assert default_engine._gap == 25
+        assert explicit_engine._gap == 17
     finally:
         default_engine.cleanup()
         explicit_engine.cleanup()
 
     assert inspect.signature(remove_text).parameters["gap"].default == 25
-    assert inspect.signature(BaseTask).parameters["gap"].default == 25
+    assert inspect.signature(WipeEngine).parameters["gap"].default == 25
     assert InpaintJob.__dataclass_fields__["gap"].default == 25
 
     captured = {}
@@ -193,21 +195,14 @@ def _save_two_track_plan(video_path, plan_dir):
     return plan_dir / JSON_FILENAME
 
 
-class _FakeCleanTask:
-    """Stand-in for the STTN task: records nothing, writes a sentinel output."""
+class _FakeInpainter:
+    """Write a sentinel output and record an inpainting metric."""
 
-    _bm = None
-    backend = type("B", (), {"__name__": "FakeBackend"})()
-    output_suffix = "clean"
-    feather_radius = 0
-    frame_mask = None
-
-    def process_video(self, reader, frame_info, mask_arr, output_dir,
-                      video_path="", progress=None):
-        self._bm["timing"]["inpainting_s"] = 0.001
-        out_path = pathlib.Path(output_dir) / "output_clean.mp4"
+    def inpaint(self, job):
+        job.metrics["inpainting_s"] = 0.001
+        out_path = pathlib.Path(job.output_dir) / f"output_{job.output_suffix}.mp4"
         out_path.write_bytes(b"clean")
-        return str(out_path)
+        return InpaintOutcome(str(out_path), "FakeBackend")
 
     def cleanup(self):
         pass
@@ -225,10 +220,11 @@ def test_cli_clean_exposes_plan_mutually_exclusive_with_mask():
 
 
 def test_cli_clean_plan_round_trip_executes_and_rejects_mismatch(monkeypatch, tmp_path):
-    monkeypatch.setattr(WipeEngine, "_ensure_model", lambda self: None)
-    monkeypatch.setattr(
-        "videowipe.engine._TASK_CLASSES", {"clean": lambda **kw: _FakeCleanTask()}
-    )
+    monkeypatch.setattr(get_registry(), "create", lambda name: _FakeInpainter())
+    monkeypatch.setattr(_FakeInpainter, "load", lambda self, weight, device: None, raising=False)
+    monkeypatch.setattr("videowipe.engine._module_available", lambda name: True)
+    monkeypatch.setattr("videowipe.engine.ensure_weight", lambda name: "fake.pth")
+    monkeypatch.setattr("videowipe.engine.ensure_onnx_weights", lambda name: "fake")
 
     def run_cli(*argv):
         monkeypatch.setattr(sys, "argv", ["videowipe", *argv])
@@ -295,6 +291,16 @@ def test_engine_rejects_unregistered_task():
 def test_read_mask_missing_file_raises_clear_error(tmp_path):
     with pytest.raises(ValueError, match="Cannot read mask image"):
         read_mask(str(tmp_path / "missing.png"))
+
+
+@pytest.mark.skipif(not shutil.which("ffprobe"), reason="requires ffprobe")
+def test_ffprobe_video_stream_selects_requested_fields_and_can_count_frames(tmp_path):
+    video = tmp_path / "sample clip.mp4"
+    _write_test_video(video, frames=4)
+    assert ffprobe_video_stream(video, "stream=width,height") == {"width": 96, "height": 64}
+    assert ffprobe_video_stream(
+        video, "stream=nb_read_frames", count_frames=True, timeout=10,
+    ) == {"nb_read_frames": "4"}
 
 
 def test_validate_mask_shape_rejects_video_size_mismatch():
@@ -801,9 +807,9 @@ def test_clean_agent_selection_overrides_local_rules(tmp_path, monkeypatch):
 
     monkeypatch.setattr(WipeEngine, "_ensure_model", lambda self: None)
     monkeypatch.setattr(
-        WipeEngine,
-        "_select_candidates_with_agent",
-        staticmethod(lambda agent, candidates, intent: [c for c in candidates if c.type == "watermark"]),
+        agent_module,
+        "select_with_agent",
+        lambda agent, candidates, intent: [c.id for c in candidates if c.type == "watermark"],
     )
 
     engine = WipeEngine(task="clean", detector=FakeDetector())
@@ -840,9 +846,9 @@ def test_clean_agent_failure_falls_back_to_local_rules(tmp_path, monkeypatch):
 
     monkeypatch.setattr(WipeEngine, "_ensure_model", lambda self: None)
     monkeypatch.setattr(
-        WipeEngine,
-        "_select_candidates_with_agent",
-        staticmethod(lambda agent, candidates, intent: None),
+        agent_module,
+        "select_with_agent",
+        lambda agent, candidates, intent: None,
     )
 
     engine = WipeEngine(task="clean", detector=FakeDetector())
@@ -1185,26 +1191,8 @@ def test_engine_writes_benchmark_json_on_manual_mask(tmp_path, monkeypatch):
     mask_arr[50:60, 10:86] = 255
     cv2.imwrite(str(mask), mask_arr)
 
-    # Stub model loading and processing
-    monkeypatch.setattr(WipeEngine, "_ensure_model", lambda self: None)
-
-    class FakeTask:
-        _bm = None
-        backend = type("B", (), {"__name__": "FakeBackend"})()
-        output_suffix = "detext"
-
-        def process_video(self, reader, frame_info, mask_arr, output_dir, video_path=""):
-            self._bm["timing"]["inpainting_s"] = 0.001
-            return os.path.join(output_dir, "output_detext.mp4")
-
-        def cleanup(self):
-            pass
-
-    monkeypatch.setattr(
-        "videowipe.engine._TASK_CLASSES", {"detext": lambda **kw: FakeTask()}
-    )
-
     engine = WipeEngine(task="detext")
+    engine._inpainter = _FakeInpainter()
     try:
         engine.process(video=video, mask=mask, output=output)
     finally:
@@ -1224,27 +1212,15 @@ def test_engine_writes_benchmark_json_on_manual_mask(tmp_path, monkeypatch):
     assert bm["error"] is None
 
 
-def test_engine_writes_benchmark_json_on_error(tmp_path, monkeypatch):
+def test_engine_writes_benchmark_json_on_error(tmp_path):
     """benchmark.json is written even when processing fails."""
     video = tmp_path / "input.mp4"
     output = tmp_path / "result"
     _write_test_video(video)
 
-    monkeypatch.setattr(WipeEngine, "_ensure_model", lambda self: None)
-
-    class FailingTask:
-        _bm = None
-        backend = type("B", (), {"__name__": "FakeBackend"})()
-
-        def process_video(self, reader, frame_info, mask_arr, output_dir, video_path=""):
+    class FailingInpainter(_FakeInpainter):
+        def inpaint(self, job):
             raise RuntimeError("inpainting failed")
-
-        def cleanup(self):
-            pass
-
-    monkeypatch.setattr(
-        "videowipe.engine._TASK_CLASSES", {"detext": lambda **kw: FailingTask()}
-    )
 
     # Create a minimal mask file
     mask = tmp_path / "mask.png"
@@ -1253,6 +1229,7 @@ def test_engine_writes_benchmark_json_on_error(tmp_path, monkeypatch):
     cv2.imwrite(str(mask), mask_arr)
 
     engine = WipeEngine(task="detext")
+    engine._inpainter = FailingInpainter()
     with pytest.raises(RuntimeError, match="inpainting failed"):
         engine.process(video=str(video), mask=str(mask), output=str(output))
     engine.cleanup()
@@ -1552,7 +1529,7 @@ def test_detect_mode_sensitive_uses_more_samples(tmp_path, monkeypatch):
 
 def test_ocr_off_builds_no_recognizer():
     """ocr='off' should always return None recognizer."""
-    assert WipeEngine._build_recognizer("off") is None
+    assert build_recognizer("off") is None
 
 
 def test_ocr_auto_degrades_gracefully(monkeypatch):
@@ -1560,9 +1537,9 @@ def test_ocr_auto_degrades_gracefully(monkeypatch):
     import sys
     # Remove ocr module if present to force re-import path
     monkeypatch.setitem(sys.modules, "videowipe.ocr", None)
-    # The from import in _build_recognizer will hit videowipe.ocr which is None,
+    # The from import in build_recognizer will hit videowipe.ocr which is None,
     # causing ImportError. Auto mode should catch and return None.
-    result = WipeEngine._build_recognizer("auto")
+    result = build_recognizer("auto")
     assert result is None
 
 
@@ -1571,7 +1548,7 @@ def test_ocr_rapidocr_raises_when_missing(monkeypatch):
     import sys
     monkeypatch.setitem(sys.modules, "videowipe.ocr", None)
     with pytest.raises(RuntimeError, match="rapidocr-onnxruntime"):
-        WipeEngine._build_recognizer("rapidocr")
+        build_recognizer("rapidocr")
 
 
 def test_recognizer_fills_text_samples(tmp_path):
@@ -1822,7 +1799,9 @@ def test_engine_sets_nonzero_feather_radius_by_default():
     engine = WipeEngine(task="detext")
     try:
         assert DEFAULT_FEATHER_RADIUS > 0
-        assert engine._task_impl.feather_radius == DEFAULT_FEATHER_RADIUS
+        assert engine.feather_radius == DEFAULT_FEATHER_RADIUS
+        engine.feather_radius = 0
+        assert engine.feather_radius == 0
     finally:
         engine.cleanup()
 

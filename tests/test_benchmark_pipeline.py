@@ -139,7 +139,7 @@ def test_metadata_failure_preserves_processing_error_and_cleans_up(tmp_path, mon
     class Engine:
         def __init__(self, **kwargs):
             assert kwargs["device"] == "mps"
-            self._task_impl = SimpleNamespace(backend=SimpleNamespace(
+            self._inpainter = SimpleNamespace(backend=SimpleNamespace(
                 benchmark_metadata=unavailable_metadata,
             ))
 

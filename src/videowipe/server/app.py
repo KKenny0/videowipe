@@ -27,12 +27,12 @@ from videowipe._config import (
     MAX_PROTECTION_REGIONS,
     MAX_REVIEW_MARKS,
     MAX_SEGMENTS_PER_TRACK,
-    STTN_BAND_RATIO,
     TRIAL_CACHE_MAX_BYTES,
     TRIAL_CACHE_MAX_ENTRIES,
     get_jobs_dir,
 )
 from videowipe._infra import atomic_write_bytes, atomic_write_json, safe_child_path, sha256_file
+from videowipe._media import ffprobe_video_stream
 from videowipe.api import CancellationToken, ProgressEvent, WipeRequest
 from videowipe.engine import WipeEngine
 from videowipe.errors import InvalidInputError, ProcessingCancelledError
@@ -262,10 +262,7 @@ def _run_preview(job: Job, intent: str | None) -> None:
     try:
         started = time.perf_counter()
         try:
-            probe = json.loads(subprocess.check_output([
-                "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                "stream=color_transfer,r_frame_rate,avg_frame_rate", "-of", "json", job.video_path,
-            ], timeout=30, stderr=subprocess.DEVNULL))["streams"][0]
+            probe = ffprobe_video_stream(job.video_path, "stream=color_transfer,r_frame_rate,avg_frame_rate")
             if probe.get("color_transfer") in {"smpte2084", "arib-std-b67"}:
                 job.input_warnings.append("HDR 视频不在本次 SDR 清理验收范围内，请检查导出颜色。")
             nominal = float(Fraction(probe.get("r_frame_rate", "0")))
@@ -319,7 +316,7 @@ def _run_inpaint(job: Job, run_dir: Path) -> None:
         plan = _prepare_execution(job, load_wipe_plan(plan_path), run_dir)
         save_wipe_plan(plan, str(run_dir))
         _update_progress(job, ProgressEvent("prepare", 0, 1))
-        job.device = _get_engine()._trial_identity()
+        job.device = _get_engine().runtime_identity()
         result = _get_engine().run(
             WipeRequest(
                 video=job.video_path,
@@ -354,12 +351,12 @@ def _retained_marks(job, plan):
     if not job.result_path or not job.review_marks or job.result_identity != job.device:
         return []
     old = load_wipe_plan(str(_job_file(job, Path(job.result_path).parent / JSON_FILENAME)))
-    radius = _get_engine()._task_impl.feather_radius
-    from videowipe.inpainters.sttn import get_inpaint_mode
+    engine = _get_engine()
+    radius = engine.feather_radius
     old_union, old_frame = execution_masks(old, radius)
     new_union, new_frame = execution_masks(plan, radius)
-    split = int(plan.source.width * STTN_BAND_RATIO)
-    if get_inpaint_mode(plan.source.height, split, old_union) != get_inpaint_mode(plan.source.height, split, new_union):
+    width, height = plan.source.width, plan.source.height
+    if engine.inpaint_bands(width, height, old_union) != engine.inpaint_bands(width, height, new_union):
         return []
     return [mark for mark in job.review_marks if mark['status'] == 'issue' and np.array_equal(
         np.squeeze(old_frame(mark['frame_index']) if old_frame else old_union),
@@ -389,7 +386,7 @@ def actual_mask(job_id: str, frame_index: int = Query(ge=0), revision: int = Que
                 raise HTTPException(status_code=409, detail='新增目标需先试擦确认出现时间')
         if frame_index >= plan.source.frame_count:
             raise HTTPException(status_code=400, detail='frame outside source')
-        union, temporal = execution_masks(plan, _get_engine()._task_impl.feather_radius)
+        union, temporal = execution_masks(plan, _get_engine().feather_radius)
         alpha = temporal(frame_index) if temporal else union[:, :, 0]
         ok, png = cv2.imencode('.png', np.rint(alpha * 255).astype(np.uint8))
         if not ok:
@@ -614,7 +611,7 @@ def _check_revision(job: Job, body: ConfirmRequest) -> None:
 def _save_review(job: Job, body: ConfirmRequest, *, allow_empty=False):
     _check_revision(job, body)
     plan, selected = _reviewed_plan(job, body, allow_empty=allow_empty)
-    if not allow_empty and not execution_masks(plan, _get_engine()._task_impl.feather_radius)[0].any():
+    if not allow_empty and not execution_masks(plan, _get_engine().feather_radius)[0].any():
         raise HTTPException(status_code=400, detail="没有需要处理的区域")
     overrides = {"selected_ids": selected, "bbox_overrides": body.bbox_overrides or {}}
     if body.segment_overrides is not None:
@@ -655,7 +652,7 @@ def _prepare_execution(job: Job, plan, run_dir):
         track.id for track in machine.remove_tracks
     }
     if new_ids:
-        plan = _get_engine()._refine_review(
+        plan = _get_engine().refine_review(
             job.video_path, machine, plan,
             _job_file(job, job.refinement_path or _plan_directory(job) / "refinement_evidence.json"),
             on_progress=lambda event: _update_progress(job, event), cancellation=job.token,
@@ -669,7 +666,7 @@ def _prepare_execution(job: Job, plan, run_dir):
     for track in plan.remove_tracks:
         if track.id in edited_segments:
             track.segments = edited_segments[track.id]
-    if not execution_masks(plan, _get_engine()._task_impl.feather_radius)[0].any():
+    if not execution_masks(plan, _get_engine().feather_radius)[0].any():
         raise InvalidInputError("没有需要处理的区域")
     if any(not track.segments for track in plan.remove_tracks):
         raise InvalidInputError("Selected target has no confirmed active frames; review required")
@@ -805,7 +802,7 @@ def _run_trial(job: Job, plan, frame_range: tuple[int, int], trial_dir: Path) ->
         _trial_range(plan, frame_range[0] / plan.source.fps,
                      (frame_range[1] - frame_range[0]) / plan.source.fps)
         _update_progress(job, ProgressEvent("prepare", 0, 1))
-        identity = _get_engine()._trial_identity()
+        identity = _get_engine().runtime_identity()
         job.token.raise_if_cancelled()
         with job.lock:
             job.device = identity
@@ -869,10 +866,7 @@ def _trial_key(plan, frame_range, identity) -> str:
 
 
 def _validate_trial_file(path, plan, frame_range):
-    probe = json.loads(subprocess.check_output([
-        "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
-        "-show_entries", "stream=width,height,nb_read_frames", "-of", "json", str(path),
-    ], stderr=subprocess.DEVNULL, timeout=60))["streams"][0]
+    probe = ffprobe_video_stream(path, "stream=width,height,nb_read_frames", count_frames=True, timeout=60)
     if (int(probe["width"]), int(probe["height"]), int(probe["nb_read_frames"])) != (
         plan.source.width, plan.source.height * 2, frame_range[1] - frame_range[0]
     ):

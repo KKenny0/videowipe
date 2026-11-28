@@ -168,8 +168,7 @@ def test_web_actual_mask_replays_local_evidence_and_rejects_stale_revision(tmp_p
               review_revision=2, final_plan_ready=True)
     monkeypatch.setenv("VIDEOWIPE_JOBS_DIR", str(tmp_path))
     monkeypatch.setattr(web, 'get_job', lambda _: job)
-    monkeypatch.setattr(web, '_get_engine', lambda: SimpleNamespace(
-        _task_impl=SimpleNamespace(feather_radius=1)))
+    monkeypatch.setattr(web, '_get_engine', lambda: SimpleNamespace(feather_radius=1))
     client = TestClient(web.app)
     for index, point in ((0, (3, 3)), (2, (3, 14))):
         response = client.get(f'/jobs/{job.id}/mask?frame_index={index}&revision=2')

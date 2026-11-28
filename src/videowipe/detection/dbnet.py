@@ -289,7 +289,7 @@ def detect_subtitle_mask(
 
     Returns:
         ``(H, W, 1)`` uint8 array with values in ``{0, 1}`` —
-        same format as :func:`~videowipe.tasks.base.read_mask`.
+        same format as :func:`~videowipe._media.read_mask`.
 
     Raises:
         ValueError: Cannot read the video.

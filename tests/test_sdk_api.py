@@ -18,46 +18,47 @@ from videowipe import (
     WipeResult,
 )
 from videowipe.detect import TextBox
+from videowipe.inpainters import InpaintOutcome
 
 
-def _fake_success(output_dir: Path):
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / "clean.mp4"
-    output_path.write_bytes(b"video")
-    (output_dir / "auto_mask.png").write_bytes(b"mask")
-    (output_dir / "benchmark.json").write_text(
-        json.dumps({
-            "backend": "FakeBackend",
-            "mask_source": "auto",
-            "timing": {"total_s": 1.25},
-        }),
-        encoding="utf-8",
-    )
-    return str(output_path)
+class _FakeInpainter:
+    def inpaint(self, job):
+        assert job.reader.isOpened()
+        for completed in (2, 4):
+            if job.progress is not None:
+                job.progress(completed, 4)
+        job.metrics["inpainting_s"] = 1.25
+        output_path = Path(job.output_dir) / "clean.mp4"
+        output_path.write_bytes(b"video")
+        return InpaintOutcome(str(output_path), "FakeBackend")
+
+
+def _sdk_run_fixture(tmp_path, monkeypatch):
+    video = tmp_path / "input.mp4"
+    _write_plan_video(video, frames=4)
+    mask = tmp_path / "mask.png"
+    pixels = np.zeros((64, 96), np.uint8)
+    pixels[50:60, 10:86] = 255
+    assert cv2.imwrite(str(mask), pixels)
+    monkeypatch.setattr("videowipe.detection.dbnet.detect_subtitle_mask",
+                        lambda *args, **kwargs: pixels[:, :, None] // 255)
+    engine = WipeEngine()
+    engine._inpainter = _FakeInpainter()
+    return engine, video, mask
 
 
 def test_run_returns_structured_result_and_progress(tmp_path, monkeypatch):
-    engine = WipeEngine()
+    engine, video, _ = _sdk_run_fixture(tmp_path, monkeypatch)
     output_dir = tmp_path / "result"
-    calls = []
-
-    def fake_process(**kwargs):
-        calls.append(kwargs)
-        kwargs["progress"](2, 4)
-        kwargs["progress"](4, 4)
-        return _fake_success(output_dir)
-
-    monkeypatch.setattr(engine, "process", fake_process)
+    monkeypatch.setattr(engine, "process", lambda **kwargs: pytest.fail("run must execute directly"))
     events = []
-    result = engine.run(
-        WipeRequest(video=tmp_path / "input.mp4", output_dir=output_dir),
-        on_progress=events.append,
-    )
+    result = engine.run(WipeRequest(video=video, output_dir=output_dir), on_progress=events.append)
 
     assert isinstance(result, WipeResult)
     assert result.backend == "FakeBackend"
     assert result.mask_source == "auto"
-    assert result.timings == {"total_s": 1.25}
+    assert result.timings["inpainting_s"] == 1.25
+    assert "total_s" in result.timings
     assert result.output_path.endswith("clean.mp4")
     assert {Path(path).name for path in result.artifacts} == {
         "auto_mask.png", "benchmark.json", "clean.mp4",
@@ -66,35 +67,33 @@ def test_run_returns_structured_result_and_progress(tmp_path, monkeypatch):
         "prepare", "inpaint", "inpaint", "complete",
     ]
     assert events[1].fraction == 0.5
-    assert calls[0]["video"] == str(tmp_path / "input.mp4")
     assert result.to_dict()["artifacts"] == list(result.artifacts)
 
 
 def test_run_preserves_manual_mask_and_preview_contract(tmp_path, monkeypatch):
-    engine = WipeEngine()
+    engine, video, mask = _sdk_run_fixture(tmp_path, monkeypatch)
     output_dir = tmp_path / "preview"
-    mask = tmp_path / "mask.png"
+    output_dir.mkdir()
+    (output_dir / "clean_preview.jpg").write_bytes(b"old preview")
+    (output_dir / "benchmark.json").write_text(json.dumps({"backend": "stale"}))
 
-    def fake_process(**kwargs):
-        output_dir.mkdir(parents=True)
-        (output_dir / "clean_preview.jpg").write_bytes(b"preview")
-        (output_dir / "benchmark.json").write_text(
-            json.dumps({"backend": "stale"}), encoding="utf-8"
-        )
-        return str(output_dir)
+    result = engine.run(WipeRequest(video=video, mask=mask, output_dir=output_dir, preview=True))
 
-    monkeypatch.setattr(engine, "process", fake_process)
-    result = engine.run(WipeRequest(
-        video=tmp_path / "input.mp4",
-        mask=mask,
-        output_dir=output_dir,
-        preview=True,
-    ))
-
+    assert result.output_path == str(output_dir)
     assert result.preview is True
     assert result.mask_source == "manual"
     assert result.backend is None
-    assert [Path(path).name for path in result.artifacts] == ["clean_preview.jpg"]
+    assert not result.artifacts
+    assert not result.timings
+
+
+def test_process_preserves_legacy_progress_and_path_return(tmp_path, monkeypatch):
+    engine, video, mask = _sdk_run_fixture(tmp_path, monkeypatch)
+    progress = []
+    output = tmp_path / "result"
+    result = engine.process(video, mask, output, progress=lambda done, total: progress.append((done, total)))
+    assert result == str(output / "clean.mp4")
+    assert progress == [(2, 4), (4, 4)]
 
 
 def test_run_rejects_non_request_and_maps_input_errors(monkeypatch):
@@ -103,10 +102,10 @@ def test_run_rejects_non_request_and_maps_input_errors(monkeypatch):
         engine.run({"video": "input.mp4"})
     assert wrong_type.value.code == "INVALID_INPUT"
 
-    def fail_process(**kwargs):
+    def fail_execute(*args):
         raise ValueError("bad mask shape")
 
-    monkeypatch.setattr(engine, "process", fail_process)
+    monkeypatch.setattr(engine, "_execute", fail_execute)
     with pytest.raises(InvalidInputError, match="bad mask shape") as invalid:
         engine.run(WipeRequest(video="input.mp4"))
     assert isinstance(invalid.value.cause, ValueError)
@@ -134,18 +133,18 @@ def test_progress_callback_error_is_not_misclassified(monkeypatch):
     assert raised.value is callback_error
 
     # Callback failure must release the engine admission lock.
-    monkeypatch.setattr(engine, "process", lambda **kwargs: "missing-output.mp4")
-    result = engine.run(WipeRequest(video="input.mp4"))
-    assert result.output_path == "missing-output.mp4"
+    request = WipeRequest(video="input.mp4")
+    monkeypatch.setattr(engine, "_execute", lambda request, ctx: WipeResult("output.mp4", None, "auto"))
+    assert engine.run(request).output_path == "output.mp4"
 
 
 def test_run_maps_processing_errors(monkeypatch):
     engine = WipeEngine()
 
-    def fail_process(**kwargs):
+    def fail_execute(*args):
         raise RuntimeError("model crashed")
 
-    monkeypatch.setattr(engine, "process", fail_process)
+    monkeypatch.setattr(engine, "_execute", fail_execute)
     with pytest.raises(ProcessingError, match="model crashed") as failed:
         engine.run(WipeRequest(video="input.mp4"))
     assert failed.value.code == "PROCESSING_FAILED"
@@ -159,8 +158,8 @@ def test_external_error_message_does_not_expose_stderr(monkeypatch):
     secret = "signed-url-secret"
     monkeypatch.setattr(
         engine,
-        "process",
-        lambda **kwargs: (_ for _ in ()).throw(ExternalModelError(secret)),
+        "_execute",
+        lambda *args: (_ for _ in ()).throw(ExternalModelError(secret)),
     )
 
     with pytest.raises(ProcessingError) as failed:
@@ -170,74 +169,49 @@ def test_external_error_message_does_not_expose_stderr(monkeypatch):
     assert secret in str(failed.value.cause)
 
 
-def test_result_excludes_unchanged_artifacts_from_previous_run(tmp_path, monkeypatch):
-    engine = WipeEngine(task="clean")
+def test_result_uses_in_memory_metrics_and_excludes_unwritten_artifacts(tmp_path, monkeypatch):
+    engine, video, mask = _sdk_run_fixture(tmp_path, monkeypatch)
     output_dir = tmp_path / "shared"
     output_dir.mkdir()
     for name in ("auto_mask.png", "clean_candidates.json", "clean_preview.jpg"):
         (output_dir / name).write_bytes(b"previous-request")
-    (output_dir / "benchmark.json").write_text(
-        json.dumps({"backend": "PreviousBackend"}), encoding="utf-8"
-    )
+    # Force the benchmark write to fail even when running as root.
+    (output_dir / "benchmark.json").mkdir()
 
-    output_path = output_dir / "current.mp4"
+    result = engine.run(WipeRequest(video=video, mask=mask, output_dir=output_dir))
 
-    def fake_process(**kwargs):
-        output_path.write_bytes(b"current-request")
-        return str(output_path)
-
-    monkeypatch.setattr(engine, "process", fake_process)
-    result = engine.run(WipeRequest(video="input.mp4", output_dir=output_dir))
-
-    assert [Path(path).name for path in result.artifacts] == ["current.mp4"]
-    assert result.backend is None
+    assert [Path(path).name for path in result.artifacts] == ["clean.mp4"]
+    assert result.backend == "FakeBackend"
+    assert result.timings["inpainting_s"] == 1.25
 
 
 def test_cancellation_is_cooperative_and_does_not_poison_engine(tmp_path, monkeypatch):
-    engine = WipeEngine()
-    output_dir = tmp_path / "result"
+    engine, video, mask = _sdk_run_fixture(tmp_path, monkeypatch)
+    request = WipeRequest(video=video, mask=mask, output_dir=tmp_path / "result")
     token = CancellationToken()
-
-    def fake_process(**kwargs):
-        kwargs["progress"](1, 2)
-        return _fake_success(output_dir)
-
-    monkeypatch.setattr(engine, "process", fake_process)
 
     def cancel_on_inpaint(event):
         if event.phase == "inpaint":
             token.cancel()
 
     with pytest.raises(ProcessingCancelledError) as cancelled:
-        engine.run(
-            WipeRequest(video="input.mp4", output_dir=output_dir),
-            on_progress=cancel_on_inpaint,
-            cancellation=token,
-        )
+        engine.run(request, on_progress=cancel_on_inpaint, cancellation=token)
     assert cancelled.value.code == "PROCESSING_CANCELLED"
 
-    # The per-run token is cleared in finally; the same engine remains usable.
-    result = engine.run(WipeRequest(video="input.mp4", output_dir=output_dir))
-    assert result.output_path.endswith("clean.mp4")
+    assert engine.run(request).output_path.endswith("clean.mp4")
 
 
 def test_cancellation_during_complete_notification_keeps_success(tmp_path, monkeypatch):
-    engine = WipeEngine()
-    output_dir = tmp_path / "result"
+    engine, video, mask = _sdk_run_fixture(tmp_path, monkeypatch)
+    request = WipeRequest(video=video, mask=mask, output_dir=tmp_path / "result")
     token = CancellationToken()
-    monkeypatch.setattr(
-        engine, "process", lambda **kwargs: _fake_success(output_dir)
-    )
 
     def cancel_on_complete(event):
         if event.phase == "complete":
             token.cancel()
 
-    result = engine.run(
-        WipeRequest(video="input.mp4", output_dir=output_dir),
-        on_progress=cancel_on_complete,
-        cancellation=token,
-    )
+    result = engine.run(request, on_progress=cancel_on_complete, cancellation=token)
+    assert token.is_cancelled
     assert result.output_path.endswith("clean.mp4")
 
 
@@ -254,16 +228,22 @@ def test_engine_busy_guard_and_cleanup_are_atomic():
         with pytest.raises(ProcessingError) as plan_busy:
             engine.plan(WipeRequest(video="input.mp4"))
         assert plan_busy.value.code == "ENGINE_BUSY"
+        with pytest.raises(ProcessingError) as process_busy:
+            engine.process("input.mp4")
+        assert process_busy.value.code == "ENGINE_BUSY"
+        with pytest.raises(ProcessingError) as identity_busy:
+            engine.runtime_identity()
+        assert identity_busy.value.code == "ENGINE_BUSY"
     finally:
         engine._run_lock.release()
 
 
-def test_pre_cancelled_request_never_enters_process(monkeypatch):
+def test_pre_cancelled_request_never_enters_execute(monkeypatch):
     engine = WipeEngine()
     token = CancellationToken()
     token.cancel()
     entered = []
-    monkeypatch.setattr(engine, "process", lambda **kwargs: entered.append(True))
+    monkeypatch.setattr(engine, "_execute", lambda *args: entered.append(True))
 
     with pytest.raises(ProcessingCancelledError):
         engine.run(WipeRequest(video="input.mp4"), cancellation=token)
@@ -622,36 +602,34 @@ def test_run_rejects_mask_and_plan_together(tmp_path):
 
 
 def test_clean_run_writes_plan_and_propagates_warnings(tmp_path, monkeypatch):
+    from videowipe.detection import temporal
+
     video = tmp_path / "input.mp4"
     _write_plan_video(video)
     out = tmp_path / "result"
     received_masks = {}
 
-    monkeypatch.setattr(WipeEngine, "_ensure_model", lambda self: None)
-
-    class FakeCleanTask:
-        _bm = None
-        backend = type("B", (), {"__name__": "FakeBackend"})()
-        output_suffix = "clean"
-        feather_radius = 0
-
-        def process_video(self, reader, frame_info, mask_arr, output_dir, video_path="", progress=None, frame_mask=None):
-            received_masks["arr"] = mask_arr
-            assert frame_mask is not None and frame_mask(0).shape == mask_arr.shape[:2]
-            self._bm["timing"]["inpainting_s"] = 0.001
-            return os.path.join(output_dir, "output_clean.mp4")
-
-        def cleanup(self):
-            pass
-
-    monkeypatch.setattr(
-        "videowipe.engine._TASK_CLASSES", {"clean": lambda **kw: FakeCleanTask()}
-    )
+    class FakeCleanInpainter:
+        def inpaint(self, job):
+            received_masks["arr"] = job.mask
+            assert job.frame_mask is not None and job.frame_mask(0).shape == job.mask.shape[:2]
+            assert job.output_suffix == "clean"
+            job.metrics["inpainting_s"] = 0.001
+            return InpaintOutcome(os.path.join(job.output_dir, "output_clean.mp4"), "FakeBackend")
 
     engine = WipeEngine(task="clean")
-    result = engine.run(WipeRequest(
-        video=video, output_dir=out, detector=_PlanFakeDetector(),
-    ))
+    engine.feather_radius = 0
+    engine._inpainter = FakeCleanInpainter()
+    refine = temporal.refine_temporal_presence
+
+    def refine_with_warning(*args, **kwargs):
+        return [*refine(*args, **kwargs), "Fixture warning from temporal refinement"]
+
+    monkeypatch.setattr(temporal, "refine_temporal_presence", refine_with_warning)
+    result = engine.run(WipeRequest(video=video, output_dir=out, detector=_PlanFakeDetector()))
+    assert "Fixture warning from temporal refinement" in result.warnings
+    preview = engine.run(WipeRequest(video=video, mask=out / "auto_mask.png", output_dir=out, preview=True))
+    assert not preview.warnings
 
     # plan artifacts surfaced
     names = {Path(p).name for p in result.artifacts}
@@ -842,7 +820,7 @@ def test_new_remove_refines_keep_and_reuses_frame_evidence(tmp_path):
         track.action = "remove"
     before = detector.calls
     evidence = tmp_path / "plan/refinement_evidence.json"
-    result = engine._refine_review(str(video), machine, reviewed, evidence,
+    result = engine.refine_review(str(video), machine, reviewed, evidence,
                                    output_dir=str(tmp_path / "execution"))
     assert detector.calls == before  # initial subtitle refinement already checked all frames
     assert all(track.segments for track in result.remove_tracks)
@@ -851,7 +829,7 @@ def test_new_remove_refines_keep_and_reuses_frame_evidence(tmp_path):
     prior = json.loads(evidence.read_text())
     prior["failed_frame_indices"] = [2]
     evidence.write_text(json.dumps(prior))
-    engine._refine_review(str(video), machine, deepcopy(reviewed), evidence,
+    engine.refine_review(str(video), machine, deepcopy(reviewed), evidence,
                           output_dir=str(tmp_path / "restored"))
     restored = json.loads((tmp_path / "restored/refinement_evidence.json").read_text())
     assert restored["failed_frame_indices"] == [2]
@@ -866,6 +844,6 @@ def test_new_remove_refines_keep_and_reuses_frame_evidence(tmp_path):
     empty = tmp_path / "empty.json"
     empty.write_text(json.dumps(saved))
     with pytest.raises(InvalidInputError, match="remove track must have at least one segment"):
-        engine._refine_review(str(video), machine, deepcopy(reviewed), empty)
+        engine.refine_review(str(video), machine, deepcopy(reviewed), empty)
     assert detector.calls == before
     assert all(track.action == "keep" for track in machine.tracks if track.id in keep_ids)

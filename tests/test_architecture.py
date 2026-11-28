@@ -11,16 +11,8 @@ PACKAGE = SOURCE / "videowipe"
 ALLOWED_CYCLES = set()
 
 COMMAND_MODULES = {"videowipe.cli", "videowipe.propainter_wipe"}
-# Phase 4 removes the server's direct imports from inpainter implementations.
-SERVER_INPAINTER_DEBT = {
-    ("videowipe.server.app", "videowipe.inpainters.sttn.get_inpaint_mode"): 1,
-}
-# Phase 5 removes private engine access. Counts block new uses of existing exceptions.
-SERVER_ENGINE_DEBT = {
-    ("videowipe.server.app", "_refine_review"): 1,
-    ("videowipe.server.app", "_task_impl"): 4,
-    ("videowipe.server.app", "_trial_identity"): 2,
-}
+SERVER_INPAINTER_DEBT = {}
+SERVER_ENGINE_DEBT = {}
 
 MODULES = {}
 PACKAGES = {}
@@ -78,17 +70,22 @@ def _path_to(graph, start, target):
 
 
 def test_legacy_packages_stay_deleted():
-    forbidden = (ROOT / "core", ROOT / "model", ROOT / "demo.py", PACKAGE / "core", PACKAGE / "core.py")
+    forbidden = (
+        ROOT / "core", ROOT / "model", ROOT / "demo.py",
+        PACKAGE / "core", PACKAGE / "core.py", PACKAGE / "tasks",
+    )
     assert not [path for path in forbidden if path.exists() or path.is_symlink()]
     sources = [(module, tree, PACKAGES[module]) for module, tree in MODULES.items()]
-    for folder in ("tests", "scripts"):
+    for folder in ("src", "tests", "scripts"):
         for path in (ROOT / folder).rglob("*.py"):
+            if path.is_relative_to(PACKAGE):
+                continue
             sources.append((str(path.relative_to(ROOT)), ast.parse(path.read_bytes(), filename=str(path)), ""))
     legacy = [
         f"{source}:{line} imports {target}"
         for source, tree, package in sources
         for target, _, line in _internal_imports(tree, package)
-        if _under(target, "videowipe.core")
+        if any(_under(target, namespace) for namespace in ("videowipe.core", "videowipe.tasks"))
     ]
     assert not legacy, "\n".join(legacy)
 
@@ -113,6 +110,7 @@ def test_layer_boundaries():
     allowed = {
         "videowipe._config": set(),
         "videowipe._infra": set(),
+        "videowipe._media": {"videowipe._config", "videowipe._infra", "videowipe.errors"},
         "videowipe.errors": set(),
         "videowipe.api": {"videowipe.errors"},
         "videowipe.plan": {"videowipe._config", "videowipe._infra", "videowipe.errors"},
@@ -228,7 +226,7 @@ def _private_engine_accesses(tree, imports):
             yield member
 
 
-def test_server_coupling_debt_only_shrinks():
+def test_server_uses_public_engine_interfaces():
     inpainter_imports = Counter()
     private_accesses = Counter()
     for module, tree in MODULES.items():
@@ -239,5 +237,5 @@ def test_server_coupling_debt_only_shrinks():
             (module, target) for target, _, _ in imports if _under(target, "videowipe.inpainters")
         )
         private_accesses.update((module, member) for member in _private_engine_accesses(tree, imports))
-    assert dict(inpainter_imports) == SERVER_INPAINTER_DEBT, f"Update server inpainter debt: {dict(inpainter_imports)}"
-    assert dict(private_accesses) == SERVER_ENGINE_DEBT, f"Update server engine debt: {dict(private_accesses)}"
+    assert dict(inpainter_imports) == SERVER_INPAINTER_DEBT, f"Server imports inpainters: {dict(inpainter_imports)}"
+    assert dict(private_accesses) == SERVER_ENGINE_DEBT, f"Server accesses private engine members: {dict(private_accesses)}"

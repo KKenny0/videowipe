@@ -143,7 +143,7 @@ def _benchmark_video(
     except Exception as exc:
         result = {"video": os.path.basename(video_path), "error": str(exc)}
     finally:
-        backend = getattr(getattr(engine, "_task_impl", None), "backend", None)
+        backend = getattr(getattr(engine, "_inpainter", None), "backend", None)
         try:
             if hasattr(backend, "benchmark_metadata"):
                 runtime = backend.benchmark_metadata()

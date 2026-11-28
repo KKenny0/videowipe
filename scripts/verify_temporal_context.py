@@ -29,7 +29,7 @@ def main():
     plan_path = Path(f'result/local-subtitle-tightening/{args.sample}/final-plan/wipe_plan.json')
     plan = load_wipe_plan(str(plan_path))
     static, alpha = execution_masks(plan, 4)
-    modes = sttn.get_inpaint_mode(plan.source.height, int(plan.source.width * 3 / 16), static)
+    modes = sttn.compute_inpaint_bands(plan.source.width, plan.source.height, static)
     cap = cv2.VideoCapture(str(video))
     fps = cap.get(cv2.CAP_PROP_FPS)
     frames = []
@@ -45,7 +45,7 @@ def main():
     outputs, rows = [], []
     with WipeEngine(task='clean', device='mps') as engine:
         engine._ensure_model()
-        backend = engine._task_impl.inpainter.backend
+        backend = engine._inpainter.backend
         for padding in (0, 5, 25):
             started = time.monotonic()
             result = []

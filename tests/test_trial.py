@@ -13,6 +13,34 @@ from videowipe.inpainters import sttn
 from videowipe.inpainters.base import InpaintJob
 
 
+def test_runtime_and_prediction_identities_share_sttn_metadata(tmp_path):
+    class Backend:
+        def benchmark_metadata(self):
+            return {"device": "cuda:0", "weight_sha256": "weights"}
+
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"source")
+    painter = sttn.STTNInpainter(ref_length=3, neighbor_stride=4)
+    painter.backend = Backend()
+    engine = WipeEngine(gap=17)
+    engine.feather_radius = 0
+    engine._inpainter = painter
+
+    runtime = engine.runtime_identity()
+    prediction = painter.prediction_identity(str(source), 96, 64)
+    assert runtime["gap"] == 17 and runtime["feather"] == 0
+    assert prediction["source_size"] == [96, 64]
+    assert runtime["precision"] == "float16-autocast"
+    assert len(runtime["implementation_sha256"]) == 64
+    for field in (
+        "implementation_sha256", "weight_sha256", "backend", "device",
+        "precision", "ref_length", "neighbor_stride", "input_size",
+    ):
+        assert prediction[field] == runtime[field]
+    source.write_bytes(b"updated source")
+    assert painter.prediction_identity(str(source), 96, 64)["source_sha256"] != prediction["source_sha256"]
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
 @pytest.mark.parametrize("interval,audio", [((5, 13), True), ((17, 20), False), ((0, 1), False), ((4, 7), False), ((10, 11), False)])
 def test_trial_matches_full_run_before_encoding(tmp_path, monkeypatch, interval, audio):
@@ -105,7 +133,7 @@ def test_sdk_rejects_invalid_trial_before_loading(interval, tmp_path):
     with WipeEngine(task="clean") as engine:
         with pytest.raises(InvalidInputError, match="trial_range"):
             engine.run(WipeRequest(video="missing.mp4", output_dir=tmp_path, trial_range=interval))
-        assert not engine._model_loaded
+        assert engine._inpainter is None
 
 
 def test_trial_rejects_file_backend(tmp_path):

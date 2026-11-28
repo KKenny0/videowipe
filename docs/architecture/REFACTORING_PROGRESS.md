@@ -8,7 +8,7 @@ Update each phase status and its verification evidence when it lands.
 | 1 | Lint & AST architecture gates, delete dead `core/`, initial ADR | Completed |
 | 2 | Config & infra SSOT (`_config.py`, `_infra.py`), `weights.py` fixes, library logging | Completed |
 | 3 | Break `plan` ↔ `planning` cycle, typed `SpatialSegment`, split `detect.py` into `detection/` | Completed |
-| 4 | Invert `WipeEngine.run()` backbone, remove `tasks/` shell, update `AGENTS.md`, tighten `cli.py` | Pending |
+| 4 | Unify engine execution, remove `tasks/`, decompose STTN, and share CLI flags | Completed |
 | 5 | Decouple `server/` layers, `create_app` / `JobStore` factory, decompose `Job` state | Pending |
 | 6 | Modularize local Web UI (`web/static/*` native ESM + CSS + logo asset) | Pending |
 | 7 | Split `tests/test_boundaries.py` by domain, finalize AST architecture gates & CI checks | Pending |
@@ -25,10 +25,10 @@ baseline. Delete an exception in the change that removes its last use.
 - Phase 3 empties `ALLOWED_CYCLES`. The AST gate limits `plan` to
   `_config`, `_infra`, and `errors` within VideoWipe and keeps
   `detection` independent of planning and execution layers.
-- Phase 4 removes the direct `server.app → inpainters.sttn.get_inpaint_mode`
-  import.
-- Phase 5 removes `server.app` access to `WipeEngine._refine_review` (1),
-  `_task_impl` (4), and `_trial_identity` (2).
+- Phase 4 empties both server coupling allowlists and deletes the `tasks/`
+  forwarding layer. The AST gate rejects imports from that layer across
+  `src/`, `tests/`, and `scripts/`. It also limits internal imports in
+  `_media` to `_config`, `_infra`, and `errors`.
 
 ## Verification
 
@@ -80,6 +80,28 @@ and temporally refined v3 plans produced byte-identical JSON and NPZ files.
 Their serialized dictionaries, trial keys, union masks, and radius-3
 execution masks matched, including all 1,629 frames for each plan version.
 The comparison files were written under the system temporary directory.
+
+Phase 4 passed `.venv/bin/python -m ruff check src/videowipe tests scripts`,
+`.venv/bin/python -m pytest -q`, and `make check PYTHON=.venv/bin/python` on
+Apple Silicon with Python 3.12.12. Pytest reported 498 passed and 6 skipped
+because PyTorch was absent. All 44 public exports matched Phase 3 by name
+and order. The `WipeEngine.process()` signature, parser flags and defaults,
+and both processing subcommands' `--help` output matched Phase 3. Four
+injected AST regressions were rejected, covering legacy imports,
+`_media` layering, and both server coupling gates.
+
+With ONNX Runtime 1.32.0 and the same local STTN weights, a synthetic
+eight-frame clip produced byte-identical MP4s before and after Phase 4
+for a full export and a five-frame trial with cold and warm prediction
+caches. The timing and cache metric names and structured progress events
+also matched. Both cache identities now hash the same implementation
+files, so subsequent requests rebuild cache entries under the new keys.
+
+Clean previews for `chinese1`, `english1`, and `others` used the same local
+DBNet weights, balanced detection, and OCR off. The three finalized
+`auto_mask.png` files matched Phase 3 byte for byte. IoU against the
+checked-in masks, measured on nonzero pixels of the feathered previews,
+was 0.425677, 0.528646, and 0.439807 respectively in both runs.
 
 Run `make check` for each phase. For mask-quality changes, compare generated
 masks against the checked-in examples under `input/detext_examples/mask/`.

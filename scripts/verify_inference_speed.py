@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 import torch
 
+from videowipe._media import read_mask
 from videowipe.inpainters import sttn
 from videowipe.inpainters.base import InpaintJob
 from videowipe.plan import (
@@ -31,7 +32,6 @@ from videowipe.plan import (
     compute_source,
     execution_masks,
 )
-from videowipe.tasks.base import read_mask
 
 
 def sha256(path):

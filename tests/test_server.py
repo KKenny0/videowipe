@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from videowipe import _infra
+from videowipe import WipeEngine, _infra
 from videowipe._infra import safe_child_path
 from videowipe.api import ProgressEvent, WipeResult
 from videowipe.cli import _build_parser
@@ -97,8 +97,7 @@ def _add_audio(video, output):
 
 class FakeEngine:
     def __init__(self):
-        from types import SimpleNamespace
-        self._task_impl = SimpleNamespace(feather_radius=4)
+        self.feather_radius = 4
         self.calls = []
 
     def plan(self, request, on_progress=None, cancellation=None, on_candidates=None):
@@ -153,10 +152,12 @@ class FakeEngine:
                            "default_selected_ids": ["c1"], "evidence": {}})
         return plan
 
-    def _trial_identity(self):
+    inpaint_bands = staticmethod(WipeEngine.inpaint_bands)
+
+    def runtime_identity(self):
         return {"backend": "fake", "device": "cpu", "weight_sha256": "fake", "precision": "float32"}
 
-    def _refine_review(self, video, machine, plan, evidence, **kwargs):
+    def refine_review(self, video, machine, plan, evidence, **kwargs):
         return plan
 
     def run(self, request, on_progress=None, cancellation=None):
@@ -1114,7 +1115,7 @@ def test_cache_key_tracks_execution_factors_and_playback_pins(client, tmp_path):
     _wait_for_state(test_client, job_id, "preview_ready")
     job = jobs.get_job(job_id)
     plan = load_wipe_plan(str(Path(job.plan_dir) / "wipe_plan.json"))
-    identity = fake._trial_identity()
+    identity = fake.runtime_identity()
     original = server_app._trial_key(plan, (0, 4), identity)
     for key in ["backend", "device", "weight_sha256", "precision", "gap", "ref_length", "neighbor_stride", "feather", "encoding", "implementation_sha256"]:
         changed = dict(identity, **{key: "different"})
