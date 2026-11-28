@@ -2,7 +2,7 @@
 import pytest
 
 from videowipe.api import ProgressEvent
-from videowipe.server import app as web
+from videowipe.server import service
 from videowipe.server.jobs import Job
 
 
@@ -10,17 +10,17 @@ from videowipe.server.jobs import Job
 def test_interleaved_prediction_composition_estimates_complete_batches(monkeypatch, batch_seconds, cached):
     job = Job('test', '', '')
     now = [0]
-    monkeypatch.setattr(web.time, 'perf_counter', lambda: now[0])
+    monkeypatch.setattr(service.time, 'perf_counter', lambda: now[0])
 
     def batch(number, bands=1, completed=None):
         completed = number * 25 if completed is None else completed
         now[0] = number * batch_seconds - 1
-        web._update_progress(job, ProgressEvent(
+        service.CleanupService.update_progress(job, ProgressEvent(
             'predict', completed, 250,
             f'hits={number if cached else 0};misses={0 if cached else number}'))
         assert job.remaining_seconds is None
         now[0] += 1
-        web._update_progress(job, ProgressEvent('compose', completed, 250, f'bands={bands}'))
+        service.CleanupService.update_progress(job, ProgressEvent('compose', completed, 250, f'bands={bands}'))
 
     for number in (1, 2, 3):
         batch(number)
@@ -35,5 +35,5 @@ def test_interleaved_prediction_composition_estimates_complete_batches(monkeypat
     assert job.remaining_seconds == [2 * batch_seconds] * 2
     batch(9, bands=0)
     assert job.remaining_seconds is None
-    web._update_progress(job, ProgressEvent('encode', 0, 1))
+    service.CleanupService.update_progress(job, ProgressEvent('encode', 0, 1))
     assert not job.progress_samples and job.remaining_seconds is None

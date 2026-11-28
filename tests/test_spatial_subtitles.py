@@ -28,8 +28,8 @@ from videowipe.plan import (
     validate_plan,
 )
 from videowipe.planning import _add_spatial_segments
-from videowipe.server.app import _trial_key
 from videowipe.server.review import compile_review
+from videowipe.server.trial_cache import trial_key
 
 
 def local_plan():
@@ -63,7 +63,7 @@ def test_local_masks_roundtrip_review_protection_and_cache_key(tmp_path):
     first, second = edited.tracks[0].spatial_segments
     first.boxes, second.boxes = second.boxes, first.boxes
     assert np.array_equal(edited.tracks[0].mask, plan.tracks[0].mask)
-    assert _trial_key(edited, (0, 6), {}) != _trial_key(plan, (0, 6), {})
+    assert trial_key(edited, (0, 6), {}) != trial_key(plan, (0, 6), {})
     protected, _ = compile_review(deepcopy(plan), protections=[
         {'id': 'p_test', 'bbox': [0, 1, 4, 7], 'segments': [[0, 1]]}])
     assert protected.schema_version == 3
@@ -155,21 +155,20 @@ def test_height_stabilization_keeps_current_width_and_stops_at_gaps():
     assert mask(3)[95,100] == 0  # A gap breaks height propagation too.
 
 
-def test_web_actual_mask_replays_local_evidence_and_rejects_stale_revision(tmp_path, monkeypatch):
+def test_web_actual_mask_replays_local_evidence_and_rejects_stale_revision(tmp_path):
     import cv2
     from fastapi.testclient import TestClient
 
-    from videowipe.server import app as web
-    from videowipe.server.jobs import Job
+    from videowipe.server.app import create_app
+    from videowipe.server.jobs import Job, JobStore
     plan = local_plan()
     save_wipe_plan(plan, str(tmp_path))
     job = Job('a'*32, str(tmp_path/'x.mp4'), str(tmp_path),
               reviewed_plan_path=str(tmp_path/'wipe_plan.json'), compiled_review_revision=2,
               review_revision=2, final_plan_ready=True)
-    monkeypatch.setenv("VIDEOWIPE_JOBS_DIR", str(tmp_path))
-    monkeypatch.setattr(web, 'get_job', lambda _: job)
-    monkeypatch.setattr(web, '_get_engine', lambda: SimpleNamespace(feather_radius=1))
-    client = TestClient(web.app)
+    store = JobStore(lambda: tmp_path)
+    store.jobs[job.id] = job
+    client = TestClient(create_app(store=store, engine=SimpleNamespace(feather_radius=1)))
     for index, point in ((0, (3, 3)), (2, (3, 14))):
         response = client.get(f'/jobs/{job.id}/mask?frame_index={index}&revision=2')
         assert response.status_code == 200, response.text

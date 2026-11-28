@@ -85,7 +85,8 @@ def serve(args):
 
     @web.app.get("/__acceptance/identity")
     def identity():
-        engine = web._engine
+        cleanup = getattr(web.app.state, "cleanup_service", None)
+        engine = cleanup.get_engine() if cleanup is not None else web._engine
         backend = runtime = None
         if engine is not None and hasattr(engine, "runtime_identity"):
             backend = getattr(engine._inpainter, "backend", None)

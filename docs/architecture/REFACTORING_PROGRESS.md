@@ -9,7 +9,7 @@ Update each phase status and its verification evidence when it lands.
 | 2 | Config & infra SSOT (`_config.py`, `_infra.py`), `weights.py` fixes, library logging | Completed |
 | 3 | Break `plan` ↔ `planning` cycle, typed `SpatialSegment`, split `detect.py` into `detection/` | Completed |
 | 4 | Unify engine execution, remove `tasks/`, decompose STTN, and share CLI flags | Completed |
-| 5 | Decouple `server/` layers, `create_app` / `JobStore` factory, decompose `Job` state | Pending |
+| 5 | Decouple `server/` layers, `create_app` / `JobStore` factory, decompose `Job` state | Completed |
 | 6 | Modularize local Web UI (`web/static/*` native ESM + CSS + logo asset) | Pending |
 | 7 | Split `tests/test_boundaries.py` by domain, finalize AST architecture gates & CI checks | Pending |
 
@@ -29,6 +29,9 @@ baseline. Delete an exception in the change that removes its last use.
   forwarding layer. The AST gate rejects imports from that layer across
   `src/`, `tests/`, and `scripts/`. It also limits internal imports in
   `_media` to `_config`, `_infra`, and `errors`.
+- Phase 5 prevents internal imports from `server.schemas`, limits
+  `server.review` to `_config`, `errors`, and `plan`, and keeps the job,
+  media, and trial-cache modules independent of the HTTP and workflow layers.
 
 ## Verification
 
@@ -102,6 +105,21 @@ DBNet weights, balanced detection, and OCR off. The three finalized
 `auto_mask.png` files matched Phase 3 byte for byte. IoU against the
 checked-in masks, measured on nonzero pixels of the feathered previews,
 was 0.425677, 0.528646, and 0.439807 respectively in both runs.
+
+Phase 5 passed `.venv/bin/python -m ruff check src/videowipe tests scripts`,
+`.venv/bin/python -m pytest -q`, and `make check PYTHON=.venv/bin/python` on
+Apple Silicon with Python 3.12.12. Pytest reported 503 passed and 6 skipped
+because PyTorch was absent.
+
+Two factory-created apps independently uploaded, reported their current
+job state, and served media under distinct jobs roots with distinct lazy
+engines. A forced worker launch failure restored nested edits and the
+prior token while retaining both locks and the playback bookkeeping.
+The OpenAPI documents and representative trial key matched Phase 4.
+With timestamps fixed, both versions wrote byte-identical schema-v1
+manifests and produced matching snapshots when restoring completed jobs,
+ready previews, and interrupted trials from each other's manifests.
+See [ADR 0002](../adr/0002-server-state-and-cache-ownership.md).
 
 Run `make check` for each phase. For mask-quality changes, compare generated
 masks against the checked-in examples under `input/detext_examples/mask/`.

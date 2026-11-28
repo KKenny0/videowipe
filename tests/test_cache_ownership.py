@@ -1,10 +1,8 @@
-from pathlib import Path
-
 import pytest
-from fastapi import HTTPException
 
-from videowipe.server import app as web
-from videowipe.server.jobs import Job
+from videowipe.server.jobs import Job, JobStore
+from videowipe.server.service import CleanupService
+from videowipe.server.trial_cache import cache_trial
 
 
 @pytest.mark.parametrize('linked_parent', [False, True])
@@ -24,12 +22,12 @@ def test_trial_eviction_never_follows_links_to_input(tmp_path, linked_parent):
     new.write_bytes(b'result')
     job = Job('a'*32, str(source), str(tmp_path), state='done')
     job.trial_cache = [{'key':str(i), 'path':relative, 'size':8} for i in range(3)]
-    web._cache_trial(job, 'new', str(new))
+    cache_trial(job, 'new', str(new))
     assert source.read_bytes() == b'original'
     assert new.read_bytes() == b'result'
 
 
-def test_prediction_cleanup_rejects_links_and_still_clears_owned_files(tmp_path, monkeypatch):
+def test_prediction_cleanup_rejects_links_and_still_clears_owned_files(tmp_path):
     source = tmp_path/'input.mp4'
     source.write_bytes(b'original')
     directory=tmp_path/'predictions'
@@ -37,19 +35,18 @@ def test_prediction_cleanup_rejects_links_and_still_clears_owned_files(tmp_path,
     entry=directory/('a'*64+'.npz')
     entry.symlink_to(source)
     job=Job('a'*32,str(source),str(tmp_path),state='done')
-    monkeypatch.setattr(web,'get_job',lambda _:job)
-    monkeypatch.setattr(web,'_job_path',lambda j,p:Path(p).resolve())
-    with pytest.raises((ValueError,HTTPException)):
-        web.clear_prediction_cache(job.id)
+    cleanup = CleanupService(JobStore(lambda: tmp_path))
+    with pytest.raises(ValueError):
+        cleanup.clear_prediction_cache(job)
     assert source.read_bytes()==b'original'
     entry.unlink()
     entry.write_bytes(b'cache')
-    assert web.clear_prediction_cache(job.id)=={'cleared':True}
+    assert cleanup.clear_prediction_cache(job)=={'cleared':True}
     assert not entry.exists() and source.read_bytes()==b'original'
     directory.rmdir()
     directory.symlink_to(tmp_path,target_is_directory=True)
     victim=tmp_path/('b'*64+'.npz')
     victim.write_bytes(b'not-cache')
-    with pytest.raises((ValueError,HTTPException)):
-        web.clear_prediction_cache(job.id)
+    with pytest.raises(ValueError):
+        cleanup.clear_prediction_cache(job)
     assert victim.read_bytes()==b'not-cache'

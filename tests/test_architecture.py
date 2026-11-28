@@ -114,7 +114,11 @@ def test_layer_boundaries():
         "videowipe.errors": set(),
         "videowipe.api": {"videowipe.errors"},
         "videowipe.plan": {"videowipe._config", "videowipe._infra", "videowipe.errors"},
+        "videowipe.server.schemas": set(),
+        "videowipe.server.review": {"videowipe._config", "videowipe.errors", "videowipe.plan"},
     }
+    server_leaves = {f"videowipe.server.{name}" for name in ("jobs", "media", "trial_cache")}
+    server_adapters = {"videowipe.server.app", "videowipe.server.service"}
     forbidden = {
         "videowipe.models": {"engine", "server", "cli", "plan", "planning", "detect", "detection", "inpainters", "tasks"},
         "videowipe.detection": {"engine", "server", "cli", "plan", "planning", "inpainters", "tasks"},
@@ -126,6 +130,8 @@ def test_layer_boundaries():
             target = _import_target(qualified)
             detail = f"{source}:{line} imports {qualified}"
             if source in allowed and target not in allowed[source]:
+                violations.append(detail)
+            if source in server_leaves and target in server_adapters:
                 violations.append(detail)
             for layer, blocked in forbidden.items():
                 if _under(source, layer) and (target == "videowipe" or target.split(".")[1] in blocked):
