@@ -1,18 +1,56 @@
 """Static fitness tests that run without importing VideoWipe or its backends."""
 
 import ast
-from collections import Counter
+from importlib.util import resolve_name
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src"
 PACKAGE = SOURCE / "videowipe"
 
-ALLOWED_CYCLES = set()
-
 COMMAND_MODULES = {"videowipe.cli", "videowipe.propainter_wipe"}
-SERVER_INPAINTER_DEBT = {}
-SERVER_ENGINE_DEBT = {}
+
+# Keys and dependency names are relative to videowipe. A wildcard covers a
+# subpackage's members. Per-module cycle checks also apply within each group.
+LAYER_IMPORTS = {
+    "videowipe": {"api", "detection", "engine", "errors", "inpainters", "plan"},
+    "_config": set(),
+    "_infra": set(),
+    "_media": {"_config", "_infra", "errors"},
+    "errors": set(),
+    "api": {"errors"},
+    "weights": {"_config", "_infra"},
+    "models.*": {"models.*"},
+    "backends": {"_infra", "models.*"},
+    "detection.*": {"_config", "_infra", "errors", "weights", "detection.*"},
+    "detect": {"detection.*"},
+    "ocr": set(),
+    "agent": {"_infra", "detection.types"},
+    "plan": {"_config", "_infra", "errors"},
+    "planning": {"_config", "agent", "detection.*", "errors", "ocr", "plan"},
+    "inpainters": {"external", "inpainters.base", "inpainters.registry", "inpainters.sttn"},
+    "inpainters.base": set(),
+    "inpainters.prediction_cache": {"_config", "_infra"},
+    "inpainters.registry": {"inpainters.base"},
+    "inpainters.sttn": {"_config", "_infra", "backends", "inpainters.base", "inpainters.prediction_cache"},
+    "external": {"_infra", "inpainters.base"},
+    "engine": {"_config", "_media", "api", "detection.*", "errors", "external", "inpainters.*", "plan", "planning", "weights"},
+    "cli": {"engine"},
+    "propainter_wipe": {"_config"},
+    "server": set(),
+    "server.errors": set(),
+    "server.schemas": set(),
+    "server.review": {"_config", "errors", "plan"},
+    "server.jobs": {"_config", "_infra", "api", "plan", "server.review"},
+    "server.media": {"_config", "_infra", "_media", "errors", "plan", "server.errors", "server.jobs"},
+    "server.trial_cache": {"_config", "_infra", "errors", "plan", "server.errors", "server.jobs", "server.media", "server.review"},
+    "server.service": {
+        "_config", "_infra", "api", "engine", "errors", "plan", "server.errors",
+        "server.jobs", "server.media", "server.review", "server.schemas", "server.trial_cache",
+    },
+    "server.app": {"engine", "errors", "server.errors", "server.jobs", "server.schemas", "server.service"},
+    "web": set(),
+}
 
 MODULES = {}
 PACKAGES = {}
@@ -28,24 +66,27 @@ def _under(name, namespace):
     return name == namespace or name.startswith(namespace + ".")
 
 
-def _internal_imports(tree, package):
+def _static_imports(tree, package):
     """Yield the qualified name, local reference, and line for each static import."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            names = [(alias.name, alias.asname or alias.name) for alias in node.names]
+            for alias in node.names:
+                yield alias.name, alias.asname or alias.name, node.lineno
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
             if node.level:
-                parts = package.split(".") if package else []
-                if node.level > len(parts):
+                if not package or node.level > len(package.split(".")):
                     continue
-                base = ".".join([*parts[:len(parts) + 1 - node.level], base]).rstrip(".")
-            names = [(f"{base}.{alias.name}", alias.asname or alias.name) for alias in node.names]
-        else:
-            continue
-        for qualified, reference in names:
-            if _under(qualified, "videowipe"):
-                yield qualified, reference, node.lineno
+                base = resolve_name("." * node.level + base, package)
+            for alias in node.names:
+                yield f"{base}.{alias.name}", alias.asname or alias.name, node.lineno
+
+
+def _internal_imports(module):
+    return (
+        entry for entry in _static_imports(MODULES[module], PACKAGES[module])
+        if _under(entry[0], "videowipe")
+    )
 
 
 def _import_target(qualified):
@@ -72,71 +113,72 @@ def _path_to(graph, start, target):
 def test_legacy_packages_stay_deleted():
     forbidden = (
         ROOT / "core", ROOT / "model", ROOT / "demo.py",
-        PACKAGE / "core", PACKAGE / "core.py", PACKAGE / "tasks",
+        PACKAGE / "core", PACKAGE / "core.py", PACKAGE / "tasks", PACKAGE / "tasks.py",
     )
-    assert not [path for path in forbidden if path.exists() or path.is_symlink()]
+    present = [str(path.relative_to(ROOT)) for path in forbidden if path.exists() or path.is_symlink()]
+    assert not present, f"Legacy paths still present: {present}"
     sources = [(module, tree, PACKAGES[module]) for module, tree in MODULES.items()]
     for folder in ("src", "tests", "scripts"):
         for path in (ROOT / folder).rglob("*.py"):
             if path.is_relative_to(PACKAGE):
                 continue
             sources.append((str(path.relative_to(ROOT)), ast.parse(path.read_bytes(), filename=str(path)), ""))
-    legacy = [
+    namespaces = ("core", "model", "demo", "videowipe.core", "videowipe.tasks")
+    violations = [
         f"{source}:{line} imports {target}"
         for source, tree, package in sources
-        for target, _, line in _internal_imports(tree, package)
-        if any(_under(target, namespace) for namespace in ("videowipe.core", "videowipe.tasks"))
+        for target, _, line in _static_imports(tree, package)
+        if any(_under(target, namespace) for namespace in namespaces)
     ]
-    assert not legacy, "\n".join(legacy)
+    assert not violations, "\n".join(violations)
 
 
 def test_import_graph_has_no_cycles():
     graph = {
-        module: {_import_target(target) for target, _, _ in _internal_imports(tree, PACKAGES[module])}
-        for module, tree in MODULES.items()
+        module: {_import_target(target) for target, _, _ in _internal_imports(module)}
+        for module in MODULES
     }
-    for pair in ALLOWED_CYCLES:
-        first, second = sorted(pair)
-        assert second in graph.get(first, ()) and first in graph.get(second, ()), f"Remove stale cycle debt: {pair}"
     for source, targets in graph.items():
         for target in sorted(targets):
-            if frozenset({source, target}) in ALLOWED_CYCLES:
-                continue
             if path := _path_to(graph, target, source):
                 raise AssertionError("Import cycle: " + " -> ".join((source, *path)))
 
 
+def _matches_layer(module, layer):
+    return _under(module, layer.removesuffix(".*")) if layer.endswith(".*") else module == layer
+
+
 def test_layer_boundaries():
-    allowed = {
-        "videowipe._config": set(),
-        "videowipe._infra": set(),
-        "videowipe._media": {"videowipe._config", "videowipe._infra", "videowipe.errors"},
-        "videowipe.errors": set(),
-        "videowipe.api": {"videowipe.errors"},
-        "videowipe.plan": {"videowipe._config", "videowipe._infra", "videowipe.errors"},
-        "videowipe.server.schemas": set(),
-        "videowipe.server.review": {"videowipe._config", "videowipe.errors", "videowipe.plan"},
-    }
-    server_leaves = {f"videowipe.server.{name}" for name in ("jobs", "media", "trial_cache")}
-    server_adapters = {"videowipe.server.app", "videowipe.server.service"}
-    forbidden = {
-        "videowipe.models": {"engine", "server", "cli", "plan", "planning", "detect", "detection", "inpainters", "tasks"},
-        "videowipe.detection": {"engine", "server", "cli", "plan", "planning", "inpainters", "tasks"},
-        "videowipe.inpainters": {"engine", "server", "cli"},
-    }
     violations = []
-    for source, tree in MODULES.items():
-        for qualified, _, line in _internal_imports(tree, PACKAGES[source]):
-            target = _import_target(qualified)
-            detail = f"{source}:{line} imports {qualified}"
-            if source in allowed and target not in allowed[source]:
-                violations.append(detail)
-            if source in server_leaves and target in server_adapters:
-                violations.append(detail)
-            for layer, blocked in forbidden.items():
-                if _under(source, layer) and (target == "videowipe" or target.split(".")[1] in blocked):
-                    violations.append(detail)
+    for source in MODULES:
+        name = source.removeprefix("videowipe.")
+        layers = [layer for layer in LAYER_IMPORTS if _matches_layer(name, layer)]
+        assert len(layers) == 1, f"{source} must have one layer rule, found {layers}"
+        allowed = LAYER_IMPORTS[layers[0]]
+        for qualified, _, line in _internal_imports(source):
+            target = _import_target(qualified).removeprefix("videowipe.")
+            if not any(_matches_layer(target, layer) for layer in allowed):
+                violations.append(f"{source}:{line} imports {qualified}")
     assert not violations, "\n".join(violations)
+
+
+def test_detect_facade_only_reexports():
+    facade = MODULES["videowipe.detect"]
+    body = facade.body[1:] if ast.get_docstring(facade) is not None else facade.body
+    reexports = []
+    violations = []
+    for node in body:
+        # Preserve the original module's cv2 attribute for compatibility.
+        if isinstance(node, ast.Import) and [(a.name, a.asname) for a in node.names] == [("cv2", "cv2")]:
+            continue
+        if isinstance(node, ast.ImportFrom):
+            source = resolve_name("." * node.level + (node.module or ""), "videowipe")
+            if source.startswith("videowipe.detection.") and all(alias.name != "*" for alias in node.names):
+                reexports.append(source)
+                continue
+        violations.append(f"videowipe.detect:{node.lineno} contains {ast.unparse(node)}")
+    assert not violations, "\n".join(violations)
+    assert reexports, "videowipe.detect must re-export detection members"
 
 
 def test_print_only_in_command_modules_and_confirmation_prompt():
@@ -148,22 +190,31 @@ def test_print_only_in_command_modules_and_confirmation_prompt():
         for statement in method.body
         for node in ast.walk(statement)
     }
-    violations = [
-        f"{module}:{node.lineno} uses print"
-        for module, tree in MODULES.items() if module not in COMMAND_MODULES
-        for node in ast.walk(tree)
-        if node not in prompt_nodes and _is_print_reference(node)
-    ]
+    violations = []
+    for module, tree in MODULES.items():
+        if module in COMMAND_MODULES:
+            continue
+        builtins_names = {"builtins"} | {
+            reference for target, reference, _ in _static_imports(tree, PACKAGES[module])
+            if target == "builtins"
+        }
+        violations.extend(
+            f"{module}:{node.lineno} uses print"
+            for node in ast.walk(tree)
+            if node not in prompt_nodes and _is_print_reference(node, builtins_names)
+        )
     assert not violations, "\n".join(violations)
 
 
-def _is_print_reference(node):
-    if isinstance(node, ast.ImportFrom) and node.module == "builtins":
+def _is_print_reference(node, builtins_names):
+    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "builtins":
         return any(alias.name == "print" for alias in node.names)
-    return (
-        isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)
-        and _reference(node) in {"print", "builtins.print"}
-    )
+    if isinstance(node, ast.Name):
+        return isinstance(node.ctx, ast.Load) and node.id == "print"
+    if access := _attribute_access(node):
+        owner, member = access
+        return member == "print" and _reference(owner) in builtins_names
+    return False
 
 
 def _reference(node):
@@ -172,13 +223,27 @@ def _reference(node):
     return ast.unparse(node) if isinstance(node, (ast.Name, ast.Attribute)) else None
 
 
+def _attribute_access(node):
+    if isinstance(node, ast.Attribute):
+        return node.value, node.attr
+    if (
+        isinstance(node, ast.Call)
+        and _reference(node.func) in {"getattr", "setattr", "hasattr", "delattr"}
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+    ):
+        return node.args[0], node.args[1].value
+    return None
+
+
 def _private_engine_accesses(tree, imports):
     """Find private imports and member access through static engine references."""
     engine_module = "videowipe.engine"
     engine_class = f"{engine_module}.WipeEngine"
     constructors = {"videowipe.WipeEngine", engine_class}
     receivers = {engine_module}
-    for target, reference, _ in imports:
+    for target, reference, line in imports:
         if target in {engine_class, "videowipe.WipeEngine"}:
             constructors.add(reference)
         elif target == engine_module:
@@ -188,7 +253,7 @@ def _private_engine_accesses(tree, imports):
             receivers.add(f"{reference}.engine")
             constructors.update({f"{reference}.WipeEngine", f"{reference}.engine.WipeEngine"})
         elif target.startswith(f"{engine_module}._"):
-            yield target.split(".")[2]
+            yield target.split(".")[2], line
 
     def annotated_engine(annotation):
         return annotation is not None and any(
@@ -198,7 +263,7 @@ def _private_engine_accesses(tree, imports):
     assignments = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and annotated_engine(node.returns):
-            receivers.add(node.name)
+            receivers.update({node.name, f"self.{node.name}", f"cls.{node.name}"})
         elif isinstance(node, ast.arg) and annotated_engine(node.annotation):
             receivers.add(node.arg)
         elif isinstance(node, ast.AnnAssign):
@@ -220,28 +285,25 @@ def _private_engine_accesses(tree, imports):
         receivers.update(aliases)
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute):
-            owner, member = node.value, node.attr
-        elif (isinstance(node, ast.Call) and _reference(node.func) in {"getattr", "setattr", "hasattr", "delattr"}
-              and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
-              and isinstance(node.args[1].value, str)):
-            owner, member = node.args[0], node.args[1].value
-        else:
-            continue
-        if member.startswith("_") and _reference(owner) in constructors | receivers:
-            yield member
+        if access := _attribute_access(node):
+            owner, member = access
+            if member.startswith("_") and _reference(owner) in constructors | receivers:
+                yield member, node.lineno
 
 
 def test_server_uses_public_engine_interfaces():
-    inpainter_imports = Counter()
-    private_accesses = Counter()
+    inpainter_imports = []
+    private_accesses = []
     for module, tree in MODULES.items():
         if not _under(module, "videowipe.server"):
             continue
-        imports = list(_internal_imports(tree, PACKAGES[module]))
-        inpainter_imports.update(
-            (module, target) for target, _, _ in imports if _under(target, "videowipe.inpainters")
+        imports = list(_internal_imports(module))
+        inpainter_imports.extend(
+            f"{module}:{line} imports {target}"
+            for target, _, line in imports if _under(target, "videowipe.inpainters")
         )
-        private_accesses.update((module, member) for member in _private_engine_accesses(tree, imports))
-    assert dict(inpainter_imports) == SERVER_INPAINTER_DEBT, f"Server imports inpainters: {dict(inpainter_imports)}"
-    assert dict(private_accesses) == SERVER_ENGINE_DEBT, f"Server accesses private engine members: {dict(private_accesses)}"
+        private_accesses.extend(
+            f"{module}:{line} accesses {member}"
+            for member, line in _private_engine_accesses(tree, imports)
+        )
+    assert not inpainter_imports + private_accesses, "\n".join(inpainter_imports + private_accesses)

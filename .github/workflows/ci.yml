@@ -34,8 +34,11 @@ jobs:
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
         run: choco install ffmpeg --yes --no-progress
-      - name: Verify media tools
-        run: python -c "import shutil; assert all(shutil.which(tool) for tool in ('ffmpeg', 'ffprobe')), 'ffmpeg and ffprobe must be on PATH'"
+      - name: Verify media and Web UI test tools
+        run: >-
+          python -c "import shutil;
+          missing = [tool for tool in ('ffmpeg', 'ffprobe', 'node') if not shutil.which(tool)];
+          assert not missing, f'Missing tools on PATH {missing}'"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev,web]"
       - run: python -m ruff check src/videowipe tests scripts

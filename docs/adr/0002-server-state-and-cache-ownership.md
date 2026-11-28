@@ -37,9 +37,14 @@ available for another attempt.
 
 `app.py` adapts HTTP requests, responses, streaming, and errors.
 `service.py` coordinates review and execution through the public engine
-interface. `schemas.py` owns Pydantic request validation and has no internal
-imports. The media helpers validate job containment and decode source
-evidence. The AST tests enforce these import directions.
+interface. `app.py` also serves `web/index.html` and mounts the native
+JavaScript modules, CSS, and logo under `/static/`. The files live in
+`src/videowipe/web/` and ship in the wheel and sdist.
+`schemas.py` owns Pydantic request validation and has no internal imports.
+`review.py` compiles review decisions into plan edits. `media.py` validates
+job containment and decodes source evidence. `trial_cache.py` validates
+and evicts completed trial clips. The AST tests enforce the dependencies
+among these modules and the public engine boundary.
 
 ## Cache ownership
 

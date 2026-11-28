@@ -8,10 +8,12 @@
 - `src/videowipe/_infra.py` owns shared file, command, and mask utilities.
 - `src/videowipe/_media.py` owns shared video probing and mask I/O.
 - `src/videowipe/backends.py` owns Torch and ONNX runtime loading.
-- `src/videowipe/detection/` owns auto mask generation and review artifacts. `detect.py` preserves its public imports.
+- `src/videowipe/detection/` owns auto mask generation and review artifacts. `detect.py` is the compatibility facade.
+- `src/videowipe/plan.py` owns persisted plans and mask projection. `planning.py` turns detection evidence into plan drafts.
 - `src/videowipe/inpainters/` owns the inpainting protocol, registry, and STTN execution and prediction caching.
 - `src/videowipe/models/` owns neural network definitions.
-- `src/videowipe/server/` owns the local HTTP adapter and job lifecycle. It uses the engine's public interfaces.
+- `src/videowipe/server/` owns the local HTTP adapter and job lifecycle. For HTTP, workflow, and cache boundaries, see [ADR 0002](docs/adr/0002-server-state-and-cache-ownership.md).
+- `src/videowipe/web/index.html` loads local modules, CSS, and the logo from `web/static/`.
 - `src/videowipe/external.py` owns the external-model subprocess adapter
   (`run_external`, `ExternalModelError`) used by `--external-command`.
 - `src/videowipe/ocr.py` owns optional RapidOCR text recognition.
@@ -25,11 +27,13 @@
 - The `tasks/` package was removed. Add orchestration to the engine and model execution to the inpainters.
 - Keep generated artifacts, exported weights, inspection frames, and processed videos out of git.
 - Do not expose CLI commands for placeholder tasks.
-- Library code should raise exceptions; CLI code should translate exceptions into process exits.
+- Library code should raise exceptions. CLI code should translate exceptions into process exits.
+- For import direction, console output, and the detection facade, see [ADR 0001](docs/adr/0001-layered-module-boundaries.md) and `tests/test_architecture.py`.
 
 ## Verification
 
 - Run `make check` before handing off code changes.
+- Put CLI, engine contract, inpainter registry, external adapter, detection, and weight tests in the corresponding `tests/test_*.py` modules. Shared synthetic media fixtures live in `tests/conftest.py`.
 - For mask-quality changes, also compare generated masks against `input/detext_examples/mask/*.png`.
 
 ## Agent skills

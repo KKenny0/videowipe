@@ -26,8 +26,8 @@ depends on modules that own planning, detection, and execution.
   mask projection. It also imports only `_config`, `_infra`, and `errors`. `planning`
   owns Clean Planning and the Clean Plan Draft, using detection evidence to
   produce a plan.
-- `detection` owns detection and mask evidence. `detect` preserves its public
-  import surface. `models` owns neural-network
+- `detection` owns detection and mask evidence. `detect` re-exports detection
+  members and preserves its existing `cv2` alias. `models` owns neural-network
   definitions. `backends` loads inference runtimes. `inpainters` consumes plans
   through their execution masks and owns inpainting and prediction caching.
 - `engine` owns SDK orchestration and assembles jobs for the inpainters.
@@ -43,11 +43,13 @@ need those operations. Design deep modules so a small interface hides
 details such as review refinement, frame processing, or cache identity
 from its callers.
 
-Enforce the boundaries with Ruff and static architecture tests in
-`make check` and CI. Tests scan local and type-only imports. Temporary
-exceptions have explicit phase owners and can only be removed as the work
-lands. The [refactoring tracker](../architecture/REFACTORING_PROGRESS.md)
-records those exceptions and their removal gates.
+Run Ruff and the static architecture tests with `make check` and CI.
+The [architecture tests](../../tests/test_architecture.py) define allowed
+import directions for every source module, including local and type-only
+imports. Console `print()` is limited to the CLI, the ProPainter entry
+point, and the interactive `WipeEngine._confirm_candidates` prompt.
+The [refactoring tracker](../architecture/REFACTORING_PROGRESS.md) records
+the removal of the temporary exceptions.
 
 Delete internal legacy code once callers, packaging, and persisted data
 dependencies have been checked. Public deprecations require a documented

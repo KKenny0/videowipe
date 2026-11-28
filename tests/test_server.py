@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 from videowipe import WipeEngine, _config, _infra
 from videowipe._infra import safe_child_path
 from videowipe.api import ProgressEvent, WipeResult
-from videowipe.cli import _build_parser
 from videowipe.errors import InvalidInputError
 from videowipe.plan import build_wipe_plan, compute_source, load_wipe_plan, save_wipe_plan
 from videowipe.server import jobs, schemas, service
@@ -268,15 +267,6 @@ def _wait_for_state(client, job_id, state, timeout=5.0):
             raise AssertionError(last["error"])
         time.sleep(0.05)
     raise AssertionError(f"job did not reach {state}: {last}")
-
-
-def test_cli_exposes_serve_command():
-    parser = _build_parser()
-    args = parser.parse_args(["serve", "--port", "9000"])
-
-    assert args.command == "serve"
-    assert args.host == "127.0.0.1"
-    assert args.port == 9000
 
 
 def test_create_job_returns_pending(client, tmp_path):

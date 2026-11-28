@@ -1,7 +1,6 @@
 # VideoWipe refactoring progress
 
-This tracker follows [ADR 0001](../adr/0001-layered-module-boundaries.md).
-Update each phase status and its verification evidence when it lands.
+This tracker records the seven completed phases of [ADR 0001](../adr/0001-layered-module-boundaries.md).
 
 | Phase | Scope | Status |
 | --- | --- | --- |
@@ -11,27 +10,21 @@ Update each phase status and its verification evidence when it lands.
 | 4 | Unify engine execution, remove `tasks/`, decompose STTN, and share CLI flags | Completed |
 | 5 | Decouple `server/` layers, `create_app` / `JobStore` factory, decompose `Job` state | Completed |
 | 6 | Modularize local Web UI (`web/static/*` native ESM + CSS + logo asset) | Completed |
-| 7 | Split `tests/test_boundaries.py` by domain, finalize AST architecture gates & CI checks | Pending |
+| 7 | Split `tests/test_boundaries.py` by domain, finalize AST architecture gates & CI checks | Completed |
 
 ## Debt ratchets
 
-[The architecture tests](../../tests/test_architecture.py) hold the current
-baseline. Delete an exception in the change that removes its last use.
+All temporary debt ratchets reached zero. Phase 2 removed the library
+`print()` exceptions, Phase 3 removed the import-cycle exceptions, and
+Phase 4 removed the server-to-inpainter imports and private engine access
+exceptions. Phase 7 deleted the remaining empty allowlists.
 
-- Phase 2 removes the six-module library `print()` allowlist. The AST gate
-  permits console output in the CLI, the ProPainter adapter, and
-  `WipeEngine._confirm_candidates`. It also requires `_config` and `_infra`
-  to have zero internal package imports.
-- Phase 3 empties `ALLOWED_CYCLES`. The AST gate limits `plan` to
-  `_config`, `_infra`, and `errors` within VideoWipe and keeps
-  `detection` independent of planning and execution layers.
-- Phase 4 empties both server coupling allowlists and deletes the `tasks/`
-  forwarding layer. The AST gate rejects imports from that layer across
-  `src/`, `tests/`, and `scripts/`. It also limits internal imports in
-  `_media` to `_config`, `_infra`, and `errors`.
-- Phase 5 prevents internal imports from `server.schemas`, limits
-  `server.review` to `_config`, `errors`, and `plan`, and keeps the job,
-  media, and trial-cache modules independent of the HTTP and workflow layers.
+The [architecture tests](../../tests/test_architecture.py) enforce layer
+dependencies across the package, reject cycles and legacy packages, and
+guard the server's use of public engine interfaces. They restrict
+`print()` to the CLI, the ProPainter entry point, and the interactive
+confirmation prompt. `detect.py` is limited to detection re-exports and
+its existing `cv2` compatibility alias.
 
 ## Verification
 
@@ -151,7 +144,40 @@ undo, protection and mask controls, trial playback, export, marking an
 issue, job restoration, cache clearing, and reset. The page reported no
 JavaScript errors and made no external requests.
 
-Run `make check` for each phase. For mask-quality changes, compare generated
-masks against the checked-in examples under `input/detext_examples/mask/`.
-Record the commands, results, and skipped coverage when marking a phase
-complete.
+### Phase 7
+
+The old `tests/test_boundaries.py` contained 83 test functions and 93
+collected cases. All 93 matched by test name and parameter ID after the
+move. An AST comparison matched the bodies, assertions, and decorators
+after normalizing the two shared fixture references.
+
+| Destination | Moved functions | Moved cases |
+| --- | ---: | ---: |
+| `tests/test_cli.py` | 7 | 7 |
+| `tests/test_engine_contracts.py` | 21 | 23 |
+| `tests/test_inpainter_registry.py` | 14 | 17 |
+| `tests/test_external_adapter.py` | 10 | 10 |
+| `tests/test_detection_unit.py` | 29 | 33 |
+| `tests/test_weights.py` | 2 | 3 |
+| Total | 83 | 93 |
+
+The existing `serve` parser case moved from `test_server.py` to
+`test_cli.py`. Four new cases cover the 44 ordered package exports,
+review artifact output, single-file weight download and reuse, and the
+detection facade. The full collection grew from 522 to 526 cases.
+On Apple Silicon with Python 3.12.12, Ruff, `python -m pytest -q`, and
+`make check` exited zero. Both test runs reported 521 passed and 6
+skipped because PyTorch was absent. One skip occurred during collection.
+A temporary source copy rejected 20 injected regressions across all six
+architecture gates. The CI workflow's FFmpeg, FFprobe, and Node preflight
+passed locally.
+
+The isolated `python -m build --outdir /tmp/videowipe-p7-dist` and
+`python scripts/verify_package.py /tmp/videowipe-p7-dist` commands exited
+zero using locally cached build dependencies and a temporary Git index.
+The wheel had 54 entries and the sdist had 89. All 49 package files,
+including the seven Web UI files, matched the worktree byte for byte in
+both archives. The sdist also matched the six split test modules and
+`conftest.py`. A fresh base wheel install passed the SDK smoke test,
+both CLI help commands, and `pip check` from outside the checkout.
+The temporary output directory was removed.
