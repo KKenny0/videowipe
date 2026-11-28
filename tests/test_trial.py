@@ -9,8 +9,8 @@ import pytest
 
 from videowipe import WipeEngine, WipeRequest
 from videowipe.errors import InvalidInputError
-from videowipe.inpainters.base import InpaintJob
 from videowipe.inpainters import sttn
+from videowipe.inpainters.base import InpaintJob
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
@@ -76,11 +76,11 @@ def test_trial_matches_full_run_before_encoding(tmp_path, monkeypatch, interval,
     assert np.array_equal(np.asarray(pixels), full_pixels[first:last])
     assert indices == list(range(first, last))
     expected_contexts = [
-        context for start, context in zip((4, 8), full_contexts)
+        context for start, context in zip((4, 8), full_contexts, strict=False)
         if max(first, start, 7) < min(last, start + 4, 11)
     ]
     assert len(contexts) == len(expected_contexts)
-    assert all(np.array_equal(a, b) for a, b in zip(contexts, expected_contexts))
+    assert all(np.array_equal(a, b) for a, b in zip(contexts, expected_contexts, strict=False))
     cap = cv2.VideoCapture(result.output_path)
     assert cap.get(cv2.CAP_PROP_FRAME_COUNT) == last - first
     assert cap.get(cv2.CAP_PROP_FRAME_HEIGHT) == 128
@@ -109,17 +109,16 @@ def test_sdk_rejects_invalid_trial_before_loading(interval, tmp_path):
 
 
 def test_trial_rejects_file_backend(tmp_path):
-    with WipeEngine(task="clean", external_command="unused") as engine:
-        with pytest.raises(InvalidInputError, match="STTN"):
-            engine.run(WipeRequest(video="missing.mp4", output_dir=tmp_path, trial_range=(0, 1)))
+    with WipeEngine(task="clean", external_command="unused") as engine, pytest.raises(InvalidInputError, match="STTN"):
+        engine.run(WipeRequest(video="missing.mp4", output_dir=tmp_path, trial_range=(0, 1)))
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg'), reason='requires ffmpeg')
 def test_prediction_reuse_matches_uncached_protected_pixels(tmp_path, monkeypatch):
     from types import SimpleNamespace
+
     from videowipe.inpainters import prediction_cache
-    from videowipe.plan import (Source, WipePlan, MaskAsset, TemporalResolution,
-                                Track, Segment, execution_masks)
+    from videowipe.plan import MaskAsset, Segment, Source, TemporalResolution, Track, WipePlan, execution_masks
     video = tmp_path / 'source.mp4'
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
                     'testsrc2=size=96x64:rate=4:duration=3', '-c:v', 'libx264', str(video)], check=True)
@@ -134,8 +133,10 @@ def test_prediction_reuse_matches_uncached_protected_pixels(tmp_path, monkeypatc
         captured.append(output.copy())
         return output
     monkeypatch.setattr(sttn, '_blend_frame_regions', record)
-    mask = np.zeros((64, 96), dtype=np.uint8); mask[52:60, 15:85] = 1
-    protect = np.zeros_like(mask); protect[50:62, 30:50] = 1
+    mask = np.zeros((64, 96), dtype=np.uint8)
+    mask[52:60, 15:85] = 1
+    protect = np.zeros_like(mask)
+    protect[50:62, 30:50] = 1
     plan = WipePlan('wipe_plan', 1, Source('source.mp4', '', 96, 64, 4, 12), {},
                     TemporalResolution(0, 0, 0), MaskAsset('wipe_plan_masks.npz', ''),
                     [Track('r', 'region', 'remove', 'remove', (15, 52, 84, 59), 1, 1,
@@ -144,7 +145,8 @@ def test_prediction_reuse_matches_uncached_protected_pixels(tmp_path, monkeypatc
     painter.backend = SimpleNamespace(benchmark_metadata=lambda: {'device': 'cpu', 'weight_sha256': 'test'})
     cache = tmp_path / 'task' / 'predictions'
     def run(use_cache, interval=None):
-        captured.clear(); calls.clear()
+        captured.clear()
+        calls.clear()
         union, temporal = execution_masks(plan, 4)
         reader = cv2.VideoCapture(str(video))
         try:
@@ -168,7 +170,8 @@ def test_prediction_reuse_matches_uncached_protected_pixels(tmp_path, monkeypatc
     assert count == 0 and np.array_equal(trial_pixels, fresh[3:7])
     reader = cv2.VideoCapture(str(video))
     for index in range(12):
-        ok, frame = reader.read(); assert ok
+        ok, frame = reader.read()
+        assert ok
         if 3 <= index < 7:
             assert np.array_equal(cached[index][protect.astype(bool)], frame[protect.astype(bool)])
     reader.release()
@@ -179,24 +182,25 @@ def test_prediction_reuse_matches_uncached_protected_pixels(tmp_path, monkeypatc
     painter.backend.benchmark_metadata = lambda: {'device': 'cpu', 'weight_sha256': 'changed'}
     changed, count = run(True)
     assert count == 3 and np.array_equal(changed, fresh)
-    moved = np.zeros_like(mask); moved[32:40, 15:85] = 1
+    moved = np.zeros_like(mask)
+    moved[32:40, 15:85] = 1
     plan.tracks[0].mask = moved
     moved_cached, count = run(True)
     assert count > 0
     moved_fresh, _ = run(False)
     assert np.array_equal(moved_cached, moved_fresh)
     plan.tracks[0].mask = mask
-    for path in cache.glob('*.npz'): path.unlink()
+    for path in cache.glob('*.npz'):
+        path.unlink()
     monkeypatch.setattr(prediction_cache, 'TASK_LIMIT', 1)
     bounded, count = run(True)
     assert count == 3 and np.array_equal(bounded, fresh) and not list(cache.glob('*.npz'))
 
 
 def test_prediction_cache_rejected_by_external_backend(tmp_path):
-    with WipeEngine(task='clean', external_command='unused') as engine:
-        with pytest.raises(InvalidInputError, match='STTN'):
-            engine.run(WipeRequest(video='missing.mp4', output_dir=tmp_path,
-                                   prediction_cache_dir=tmp_path / 'predictions'))
+    with WipeEngine(task='clean', external_command='unused') as engine, pytest.raises(InvalidInputError, match='STTN'):
+        engine.run(WipeRequest(video='missing.mp4', output_dir=tmp_path,
+                               prediction_cache_dir=tmp_path / 'predictions'))
 
 
 def test_prediction_identity_and_shared_capacity(tmp_path, monkeypatch):
@@ -238,6 +242,7 @@ def test_prediction_identity_and_shared_capacity(tmp_path, monkeypatch):
 def test_prediction_cache_rejects_forged_array_header_before_allocation(tmp_path, monkeypatch):
     import io
     import zipfile
+
     from videowipe.inpainters.prediction_cache import PredictionCache
     cache = PredictionCache(tmp_path, {})
     key = cache.key(0, 1, 0, 120)

@@ -12,6 +12,7 @@ benchmark_report.json
 .pytest-tmp*/
 .pytest_cache/
 .ruff_cache/
+.venv/
 build/
 dist/
 *.egg-info/

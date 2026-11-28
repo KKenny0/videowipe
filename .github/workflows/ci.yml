@@ -38,6 +38,7 @@ jobs:
         run: python -c "import shutil; assert all(shutil.which(tool) for tool in ('ffmpeg', 'ffprobe')), 'ffmpeg and ffprobe must be on PATH'"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev,web]"
+      - run: python -m ruff check src/videowipe tests scripts
       - run: python -m pytest -q
 
   package:

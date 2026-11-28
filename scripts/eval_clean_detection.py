@@ -1554,7 +1554,7 @@ def main() -> None:
         for path in videos:
             try:
                 report = _eval_video(path, args.mask_dir, args.detect_mode, args.ocr)
-            except Exception as exc:  # noqa: BLE001 - one bad video must not hide the rest.
+            except Exception as exc:
                 print(f"ERROR processing {path}: {exc}", file=sys.stderr)
                 reports.append(
                     {

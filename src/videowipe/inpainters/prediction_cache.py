@@ -1,14 +1,15 @@
 """Bounded STTN crop predictions; optional acceleration, never an output store."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
-from pathlib import Path
 import threading
 import uuid
 import warnings
 import zipfile
+from pathlib import Path
 
 import numpy as np
 
@@ -74,7 +75,7 @@ class PredictionCache:
         except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
             self.corrupt += 1
             self.misses += 1
-            warnings.warn(f"Corrupt prediction cache ignored: {path.name}", RuntimeWarning)
+            warnings.warn(f"Corrupt prediction cache ignored: {path.name}", RuntimeWarning, stacklevel=1)
             return None
 
     def write(self, key, frames):
@@ -111,10 +112,8 @@ class PredictionCache:
                 os.replace(temporary, destination)
                 self.writes += 1
         except OSError:
-            warnings.warn("Prediction cache write skipped; processing continues", RuntimeWarning)
+            warnings.warn("Prediction cache write skipped; processing continues", RuntimeWarning, stacklevel=1)
         finally:
             if temporary is not None:
-                try:
+                with contextlib.suppress(OSError):
                     temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 
 
 def _resolve_propainter_dir(arg=None):
@@ -128,16 +129,14 @@ def main(argv=None):
             "--fp16",
             "--save_fps", str(int(fps)),
         ]
-        log_handle = None
-        output_sink = subprocess.DEVNULL
-        if args.log_file:
-            try:
-                log_handle = open(args.log_file, "w", encoding="utf-8")
-            except OSError:
-                print("ERROR: unable to open the requested log file", file=sys.stderr)
-                return 1
-            output_sink = log_handle
-        try:
+        with ExitStack() as files:
+            output_sink = subprocess.DEVNULL
+            if args.log_file:
+                try:
+                    output_sink = files.enter_context(open(args.log_file, "w", encoding="utf-8"))
+                except OSError:
+                    print("ERROR: unable to open the requested log file", file=sys.stderr)
+                    return 1
             result = subprocess.run(
                 command,
                 cwd=propainter_dir,
@@ -145,9 +144,6 @@ def main(argv=None):
                 stderr=output_sink,
                 check=False,
             )
-        finally:
-            if log_handle is not None:
-                log_handle.close()
         if result.returncode != 0:
             print(
                 f"ERROR: ProPainter exited with code {result.returncode}",

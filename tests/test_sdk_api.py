@@ -346,7 +346,7 @@ def test_progress_event_with_unknown_total_has_no_fraction():
 
 def _write_plan_video(path, frames=30, width=96, height=64):
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 4, (width, height))
-    for i in range(frames):
+    for _i in range(frames):
         frame = np.zeros((height, width, 3), dtype=np.uint8)
         frame[50:60, 8:88] = 200  # subtitle band
         frame[5:15, 38:58] = 200  # persistent top overlay (logo)
@@ -491,7 +491,7 @@ def test_plan_does_not_finish_detect_when_preview_write_returns_false(
     events = []
     monkeypatch.setattr("videowipe.detect.cv2.imwrite", lambda *_args: False)
 
-    with pytest.raises(OSError, match="clean_preview.jpg"):
+    with pytest.raises(OSError, match=r"clean_preview\.jpg"):
         WipeEngine(task="clean").plan(
             WipeRequest(
                 video=video, output_dir=tmp_path / "out",
@@ -515,7 +515,7 @@ def test_plan_does_not_finish_persist_when_overview_write_returns_false(
         lambda path, _image: not str(path).endswith("auto_mask.png"),
     )
 
-    with pytest.raises(OSError, match="auto_mask.png"):
+    with pytest.raises(OSError, match=r"auto_mask\.png"):
         WipeEngine(task="clean").plan(
             WipeRequest(
                 video=video, output_dir=tmp_path / "out",
@@ -598,7 +598,7 @@ def test_clean_preview_run_maps_failed_overview_write(tmp_path, monkeypatch):
         lambda path, _image: not str(path).endswith("auto_mask.png"),
     )
 
-    with pytest.raises(ProcessingError, match="auto_mask.png"):
+    with pytest.raises(ProcessingError, match=r"auto_mask\.png"):
         WipeEngine(task="clean").run(
             WipeRequest(
                 video=video, output_dir=tmp_path / "out",

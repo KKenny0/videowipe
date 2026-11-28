@@ -5,10 +5,9 @@ import json
 import shlex
 import shutil
 import subprocess
-from typing import Iterable
+from collections.abc import Iterable
 
 from videowipe.detect import CleanCandidate
-
 
 _AGENT_COMMANDS = {
     "codex": ["codex", "exec", "-"],

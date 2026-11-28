@@ -33,10 +33,11 @@ import json
 import logging
 import os
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
-from typing import Iterable, Iterator, List, Literal, Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 import cv2
 import numpy as np
@@ -162,7 +163,7 @@ class TextDetector(Protocol):
                 ]
     """
 
-    def detect(self, frame: np.ndarray) -> List[TextBox]:
+    def detect(self, frame: np.ndarray) -> list[TextBox]:
         """Detect text regions in a BGR ``uint8`` frame.
 
         Args:
@@ -273,7 +274,7 @@ class DBNetDetector:
         self._cached_input_size = result
         return result
 
-    def detect(self, frame: np.ndarray) -> List[TextBox]:
+    def detect(self, frame: np.ndarray) -> list[TextBox]:
         """Run text detection on a single frame."""
         h, w = frame.shape[:2]
         if self._adaptive:
@@ -299,10 +300,10 @@ class DBNetDetector:
             self._manual_only = True
         return boxes
 
-    def _detect_hl(self, frame: np.ndarray) -> List[TextBox]:
+    def _detect_hl(self, frame: np.ndarray) -> list[TextBox]:
         detections, confidences = self._hl_model.detect(frame)
         boxes: list[TextBox] = []
-        for pts, conf in zip(detections, confidences):
+        for pts, conf in zip(detections, confidences, strict=False):
             pts = pts.squeeze()
             if pts.ndim != 2 or pts.shape[0] < 3:
                 continue
@@ -316,7 +317,7 @@ class DBNetDetector:
         frame: np.ndarray,
         input_w: int | None = None,
         input_h: int | None = None,
-    ) -> List[TextBox]:
+    ) -> list[TextBox]:
         iw = input_w or self._input_w
         ih = input_h or self._input_h
         h, w = frame.shape[:2]
@@ -419,7 +420,7 @@ def _sample_frames_with_indices(
     return list(_iter_sample_frames_with_indices(video_path, count))
 
 
-def _sample_frames(video_path: str, count: int = 30) -> List[np.ndarray]:
+def _sample_frames(video_path: str, count: int = 30) -> list[np.ndarray]:
     """Uniformly sample *count* frames from a video (drops frame indices)."""
     return [frame for _, frame in _sample_frames_with_indices(video_path, count)]
 
@@ -916,10 +917,7 @@ def _band_fallback_detect(
     if mode == "force":
         bands.append(("top", 0, 0, w - 1, max(0, int(h * 0.25) - 1)))
 
-    if mode == "light":
-        variants = ["original", "contrast"]
-    else:
-        variants = ["original", "contrast", "inverted"]
+    variants = ["original", "contrast"] if mode == "light" else ["original", "contrast", "inverted"]
 
     freq = np.zeros((h, w), dtype=np.float32)
     n_valid = 0
@@ -1420,7 +1418,7 @@ def detect_clean_candidates(
             candidate.bbox[0] - detail.bbox[0],
             detail.bbox[2] - candidate.bbox[2],
         )
-        if horizontal_extension < max(4, int(round(anchor_width * 0.08))):
+        if horizontal_extension < max(4, round(anchor_width * 0.08)):
             continue
         detail_mask = cv2.dilate(
             detail.mask[:, :, 0],
@@ -1581,7 +1579,7 @@ def _contrast_recovered_boxes(
         return [confirmed[coords] for coords in sorted(confirmed)]
     finally:
         if manual_only is not None:
-            detector._manual_only = manual_only  # noqa: SLF001
+            detector._manual_only = manual_only
 
 
 def refine_temporal_presence(

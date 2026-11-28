@@ -5,8 +5,8 @@ Uses decoded upper bands from existing samples, preserving them as exact truth.
 """
 import hashlib
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -95,11 +95,12 @@ def main():
             try:
                 for j in range(50):
                     panels=[clean[j].copy(),contaminated[j].copy(),variants['padding_0'][j].copy(),variants['padding_5'][j].copy()]
-                    for panel,label in zip(panels,['truth','subtitle input','padding 0','padding 5']):
+                    for panel,label in zip(panels,['truth','subtitle input','padding 0','padding 5'], strict=False):
                         cv2.putText(panel,label,(5,16),cv2.FONT_HERSHEY_SIMPLEX,.45,(0,255,255),1)
                     image=np.vstack(panels)
                     pipe.stdin.write(image.tobytes())
-                    if j in (10,24,25,35):cv2.imwrite(str(folder/f'frame-{j}.png'),image)
+                    if j in (10,24,25,35):
+                        cv2.imwrite(str(folder/f'frame-{j}.png'),image)
             finally:
                 pipe.stdin.close()
                 assert pipe.wait()==0

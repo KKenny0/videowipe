@@ -46,7 +46,7 @@ def run_external(command: str, video_path: str, mask_path: str,
     Raises :class:`ExternalModelError` on a missing executable, a non-zero
     exit, or a missing output video.
     """
-    cmd = _split_command(command) + [video_path, mask_path, output_dir]
+    cmd = [*_split_command(command), video_path, mask_path, output_dir]
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True, check=False,

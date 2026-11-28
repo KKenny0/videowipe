@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
-from pathlib import Path
 import os
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -49,7 +49,7 @@ def _blend_frame_regions(frame_ori, comp_frames, modes, mask):
     """Blend prepared model crops without converting the whole frame to float."""
     active = [
         (mode, comp)
-        for mode, comp in zip(modes, comp_frames)
+        for mode, comp in zip(modes, comp_frames, strict=False)
         if comp is not None
     ]
     frame = frame_ori.copy()
@@ -205,7 +205,7 @@ class STTNInpainter:
             runtime = self.backend.benchmark_metadata()
             implementation = hashlib.sha256()
             package = Path(__file__).resolve().parents[1]
-            for name in ('inpainters/sttn.py', 'backends.py', 'models/sttn.py', 'core/spectral_norm.py'):
+            for name in ('inpainters/sttn.py', 'backends.py', 'models/sttn.py', 'models/spectral_norm.py'):
                 implementation.update((package / name).read_bytes())
             identity = dict(runtime, source_sha256=_sha256_file(job.video_path),
                             source_size=[ori_w, ori_h], input_size=[w, h],
@@ -249,189 +249,181 @@ class STTNInpainter:
             "-movflags", "+faststart",
             video_out_path,
         ]
-        stderr_file = tempfile.TemporaryFile()
-        pipe = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=stderr_file)
-        stdin_closed = False
-        processing_failed = False
-        try:
-            if job.video_path and isinstance(reader, _VIDEO_CAPTURE_TYPE):
-                candidate_reader = cv2.VideoCapture(job.video_path)
-                if candidate_reader.isOpened():
-                    output_reader = candidate_reader
-                else:
-                    candidate_reader.release()
-            if context_start:
-                if not reader.set(cv2.CAP_PROP_POS_FRAMES, context_start):
-                    raise ValueError("Cannot seek source video for trial")
-                if output_reader is not None and not output_reader.set(
-                    cv2.CAP_PROP_POS_FRAMES, context_start
-                ):
-                    raise ValueError("Cannot seek comparison video for trial")
+        with tempfile.TemporaryFile() as stderr_file:
+            pipe = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+            stdin_closed = False
+            try:
+                if job.video_path and isinstance(reader, _VIDEO_CAPTURE_TYPE):
+                    candidate_reader = cv2.VideoCapture(job.video_path)
+                    if candidate_reader.isOpened():
+                        output_reader = candidate_reader
+                    else:
+                        candidate_reader.release()
+                if context_start:
+                    if not reader.set(cv2.CAP_PROP_POS_FRAMES, context_start):
+                        raise ValueError("Cannot seek source video for trial")
+                    if output_reader is not None and not output_reader.set(
+                        cv2.CAP_PROP_POS_FRAMES, context_start
+                    ):
+                        raise ValueError("Cannot seek comparison video for trial")
 
-            # Backend instances are shared runtime objects; keep inference
-            # serialized until the backend declares a thread-safety contract.
-            t_inpaint_start = time.monotonic()
-            output_decoded = context_start
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                for i in range(first_segment, last_segment):
-                    start_f = i * gap
-                    end_f = min((i + 1) * gap, video_length)
-                    print(f"Processing frames {start_f + 1}-{end_f}/{video_length}")
+                # Backend instances are shared runtime objects; keep inference
+                # serialized until the backend declares a thread-safety contract.
+                t_inpaint_start = time.monotonic()
+                output_decoded = context_start
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                    for i in range(first_segment, last_segment):
+                        start_f = i * gap
+                        end_f = min((i + 1) * gap, video_length)
+                        print(f"Processing frames {start_f + 1}-{end_f}/{video_length}")
 
-                    # Cache only emitted masks. Keep all context frames whenever
-                    # any emitted pixel in a band needs a prediction.
-                    segment_masks = {}
-                    active_modes = set(range(len(mode)))
-                    if job.frame_mask is not None:
-                        active_modes = set()
-                        for index in range(max(start_f, first), min(end_f, last)):
-                            alpha = np.asarray(job.frame_mask(index))
-                            # Only the plan producer guarantees stable storage.
-                            # Even readonly views from custom callbacks can alias
-                            # a buffer that the next callback invocation changes.
-                            if not getattr(job.frame_mask, "_videowipe_stable_masks", False):
-                                alpha = alpha.copy()
-                            if alpha.ndim == 2:
-                                alpha = alpha[:, :, None]
-                            segment_masks[index] = alpha
-                            for k, (top, bottom) in enumerate(mode):
-                                if k not in active_modes and np.any(alpha[top:bottom] != 0):
-                                    active_modes.add(k)
+                        # Cache only emitted masks. Keep all context frames whenever
+                        # any emitted pixel in a band needs a prediction.
+                        segment_masks = {}
+                        active_modes = set(range(len(mode)))
+                        if job.frame_mask is not None:
+                            active_modes = set()
+                            for index in range(max(start_f, first), min(end_f, last)):
+                                alpha = np.asarray(job.frame_mask(index))
+                                # Only the plan producer guarantees stable storage.
+                                # Even readonly views from custom callbacks can alias
+                                # a buffer that the next callback invocation changes.
+                                if not getattr(job.frame_mask, "_videowipe_stable_masks", False):
+                                    alpha = alpha.copy()
+                                if alpha.ndim == 2:
+                                    alpha = alpha[:, :, None]
+                                segment_masks[index] = alpha
+                                for k, (top, bottom) in enumerate(mode):
+                                    if k not in active_modes and np.any(alpha[top:bottom] != 0):
+                                        active_modes.add(k)
 
-                    prediction_started = time.monotonic()
-                    comps = {}
-                    keys = {}
-                    if cache is not None:
-                        for k in active_modes:
-                            keys[k] = cache.key(start_f, end_f, *mode[k])
-                            cached = cache.read(keys[k], end_f - start_f)
-                            if cached is not None:
-                                comps[k] = cached
-                    missing_modes = active_modes - comps.keys()
-                    frames_hr = [] if output_reader is None else None
-                    frames = {k: [] for k in range(len(mode))}
-
-                    for local_index in range(end_f - start_f):
-                        success, image = reader.read()
-                        if not success:
-                            raise ValueError(
-                                f"STTN inference decoded {start_f + local_index} "
-                                f"frames; expected {video_length}"
-                            )
-                        if frames_hr is not None:
-                            frames_hr.append(image)
-                        for k in missing_modes:
-                            from_h, to_h = mode[k]
-                            frames[k].append(cv2.resize(
-                                image[from_h:to_h], (w, h),
-                                interpolation=cv2.INTER_LINEAR,
-                            ).astype(np.float32))
-
-                    futures = {
-                        k: executor.submit(
-                            _process_segment,
-                            frames[k], self.backend, w, h,
-                            self.ref_length, self.neighbor_stride,
-                        )
-                        for k in range(len(mode))
-                        if frames[k]
-                    }
-                    for k, future in futures.items():
-                        comps[k] = future.result()
+                        prediction_started = time.monotonic()
+                        comps = {}
+                        keys = {}
                         if cache is not None:
-                            cache.write(keys[k], comps[k])
-                    prediction_s += time.monotonic() - prediction_started
-                    if cache is not None and job.phase_progress is not None:
-                        job.phase_progress('predict', min(end_f, last) - first, last - first,
-                                           f'hits={cache.hits};misses={cache.misses}')
-                    composition_started = time.monotonic()
+                            for k in active_modes:
+                                keys[k] = cache.key(start_f, end_f, *mode[k])
+                                cached = cache.read(keys[k], end_f - start_f)
+                                if cached is not None:
+                                    comps[k] = cached
+                        missing_modes = active_modes - comps.keys()
+                        frames_hr = [] if output_reader is None else None
+                        frames = {k: [] for k in range(len(mode))}
 
-                    for j in range(end_f - start_f):
-                        if output_reader is not None:
-                            success, frame_ori = output_reader.read()
+                        for local_index in range(end_f - start_f):
+                            success, image = reader.read()
                             if not success:
                                 raise ValueError(
-                                    f"STTN output decoded {output_decoded} frames; "
-                                    f"expected {video_length}"
+                                    f"STTN inference decoded {start_f + local_index} "
+                                    f"frames; expected {video_length}"
                                 )
-                            output_decoded += 1
-                        else:
-                            frame_ori = frames_hr[j]
-                        if not first <= start_f + j < last:
-                            continue
-                        # Per-frame temporal mask (global index start_f + j) when a
-                        # WipePlan supplies one; else the static whole-video mask.
-                        if job.frame_mask is not None:
-                            per_frame = segment_masks[start_f + j]
-                        frame_comps = []
-                        for k in range(len(mode)):
-                            if comps.get(k) and j < len(comps[k]) and comps[k][j] is not None:
-                                mode_height = mode[k][1] - mode[k][0]
-                                comp = cv2.resize(
-                                    comps[k][j], (ori_w, mode_height),
-                                )
-                                comp = cv2.cvtColor(
-                                    np.array(comp).astype(np.uint8), cv2.COLOR_BGR2RGB
-                                ).astype(np.float32)
-                                frame_comps.append(comp)
+                            if frames_hr is not None:
+                                frames_hr.append(image)
+                            for k in missing_modes:
+                                from_h, to_h = mode[k]
+                                frames[k].append(cv2.resize(
+                                    image[from_h:to_h], (w, h),
+                                    interpolation=cv2.INTER_LINEAR,
+                                ).astype(np.float32))
+
+                        futures = {
+                            k: executor.submit(
+                                _process_segment,
+                                frames[k], self.backend, w, h,
+                                self.ref_length, self.neighbor_stride,
+                            )
+                            for k in range(len(mode))
+                            if frames[k]
+                        }
+                        for k, future in futures.items():
+                            comps[k] = future.result()
+                            if cache is not None:
+                                cache.write(keys[k], comps[k])
+                        prediction_s += time.monotonic() - prediction_started
+                        if cache is not None and job.phase_progress is not None:
+                            job.phase_progress('predict', min(end_f, last) - first, last - first,
+                                               f'hits={cache.hits};misses={cache.misses}')
+                        composition_started = time.monotonic()
+
+                        for j in range(end_f - start_f):
+                            if output_reader is not None:
+                                success, frame_ori = output_reader.read()
+                                if not success:
+                                    raise ValueError(
+                                        f"STTN output decoded {output_decoded} frames; "
+                                        f"expected {video_length}"
+                                    )
+                                output_decoded += 1
                             else:
-                                frame_comps.append(None)
-                        # Soft alpha blend: mask is float32 in [0,1] when
-                        # feather_radius > 0, else uint8 in {0,1}.
-                        blend_mask = per_frame if job.frame_mask is not None else job.mask
-                        frame = _blend_frame_regions(
-                            frame_ori, frame_comps, mode, blend_mask,
-                        )
-                        if job.dual:
-                            frame = np.vstack([frame_ori, frame])
-                        pipe.stdin.write(frame.tobytes())
+                                frame_ori = frames_hr[j]
+                            if not first <= start_f + j < last:
+                                continue
+                            # Per-frame temporal mask (global index start_f + j) when a
+                            # WipePlan supplies one; else the static whole-video mask.
+                            if job.frame_mask is not None:
+                                per_frame = segment_masks[start_f + j]
+                            frame_comps = []
+                            for k in range(len(mode)):
+                                if comps.get(k) and j < len(comps[k]) and comps[k][j] is not None:
+                                    mode_height = mode[k][1] - mode[k][0]
+                                    comp = cv2.resize(
+                                        comps[k][j], (ori_w, mode_height),
+                                    )
+                                    comp = cv2.cvtColor(
+                                        np.array(comp).astype(np.uint8), cv2.COLOR_BGR2RGB
+                                    ).astype(np.float32)
+                                    frame_comps.append(comp)
+                                else:
+                                    frame_comps.append(None)
+                            # Soft alpha blend: mask is float32 in [0,1] when
+                            # feather_radius > 0, else uint8 in {0,1}.
+                            blend_mask = per_frame if job.frame_mask is not None else job.mask
+                            frame = _blend_frame_regions(
+                                frame_ori, frame_comps, mode, blend_mask,
+                            )
+                            if job.dual:
+                                frame = np.vstack([frame_ori, frame])
+                            pipe.stdin.write(frame.tobytes())
 
-                    composition_s += time.monotonic() - composition_started
-                    if job.phase_progress is not None:
-                        job.phase_progress("compose" if cache is not None else "inpaint", min(end_f, last) - first,
-                                           last - first, f"bands={len(active_modes)}")
-                    elif job.progress is not None:
-                        job.progress(min(end_f, last) - first, last - first)
+                        composition_s += time.monotonic() - composition_started
+                        if job.phase_progress is not None:
+                            job.phase_progress("compose" if cache is not None else "inpaint", min(end_f, last) - first,
+                                               last - first, f"bands={len(active_modes)}")
+                        elif job.progress is not None:
+                            job.progress(min(end_f, last) - first, last - first)
 
-            if job.phase_progress is not None:
-                job.phase_progress("encode", 0, 1, None)
-            encoding_started = time.monotonic()
-            pipe.stdin.close()
-            stdin_closed = True
-            pipe.wait()
-
-            if isinstance(job.metrics, dict):
-                job.metrics.update(prediction_s=round(prediction_s, 4),
-                                   composition_s=round(composition_s, 4),
-                                   encoding_finalize_s=round(time.monotonic() - encoding_started, 4))
-                if cache is not None:
-                    job.metrics.update(prediction_hits=cache.hits, prediction_misses=cache.misses,
-                                       prediction_corrupt=cache.corrupt, prediction_writes=cache.writes)
-                job.metrics["inpainting_s"] = round(
-                    time.monotonic() - t_inpaint_start, 3
-                )
-        except Exception:
-            processing_failed = True
-            raise
-        finally:
-            if output_reader is not None:
-                output_reader.release()
-            if not stdin_closed and pipe.stdin is not None:
+                if job.phase_progress is not None:
+                    job.phase_progress("encode", 0, 1, None)
+                encoding_started = time.monotonic()
                 pipe.stdin.close()
-            if pipe.poll() is None:
-                pipe.terminate()
+                stdin_closed = True
                 pipe.wait()
-            if processing_failed:
-                stderr_file.close()
-        if pipe.returncode != 0:
-            stderr_file.seek(0)
-            stderr = stderr_file.read().decode(errors="replace")
-            stderr_file.close()
-            raise RuntimeError(
-                f"FFmpeg exited with code {pipe.returncode}:\n"
-                f"{stderr}"
-            )
-        stderr_file.close()
+
+                if isinstance(job.metrics, dict):
+                    job.metrics.update(prediction_s=round(prediction_s, 4),
+                                       composition_s=round(composition_s, 4),
+                                       encoding_finalize_s=round(time.monotonic() - encoding_started, 4))
+                    if cache is not None:
+                        job.metrics.update(prediction_hits=cache.hits, prediction_misses=cache.misses,
+                                           prediction_corrupt=cache.corrupt, prediction_writes=cache.writes)
+                    job.metrics["inpainting_s"] = round(
+                        time.monotonic() - t_inpaint_start, 3
+                    )
+            finally:
+                if output_reader is not None:
+                    output_reader.release()
+                if not stdin_closed and pipe.stdin is not None:
+                    pipe.stdin.close()
+                if pipe.poll() is None:
+                    pipe.terminate()
+                    pipe.wait()
+            if pipe.returncode != 0:
+                stderr_file.seek(0)
+                stderr = stderr_file.read().decode(errors="replace")
+                raise RuntimeError(
+                    f"FFmpeg exited with code {pipe.returncode}:\n"
+                    f"{stderr}"
+                )
         if job.phase_progress is not None:
             job.phase_progress("encode", 1, 1, None)
         print(f"Saved to {video_out_path}")

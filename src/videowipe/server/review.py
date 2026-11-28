@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+
 import numpy as np
 
 from videowipe.errors import InvalidInputError

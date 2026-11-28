@@ -1,17 +1,18 @@
 """WipeEngine and convenience functions."""
 from __future__ import annotations
 
-import importlib
 import hashlib
+import importlib
 import json
 import os
 import platform
 import threading
 import time
-from functools import lru_cache
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -42,7 +43,11 @@ from videowipe.plan import (
 )
 from videowipe.planning import (
     build_recognizer,
+)
+from videowipe.planning import (
     finalize as finalize_clean_plan,
+)
+from videowipe.planning import (
     prepare as prepare_clean_plan,
 )
 from videowipe.tasks.base import (
@@ -78,7 +83,7 @@ _DEFAULT_WEIGHTS_ONNX = {
 _DEFAULT_FEATHER_RADIUS = 4
 
 
-@lru_cache(maxsize=None)
+@cache
 def _module_available(name: str) -> bool:
     """Return whether a backend can actually be imported in this process."""
     try:
@@ -137,14 +142,14 @@ class WipeEngine:
     def __init__(
         self,
         task: str = "detext",
-        weight: Optional[str] = None,
+        weight: str | None = None,
         device: str = "auto",
         gap: int = 25,
         dual: bool = False,
-        detector: Optional[TextDetector] = None,
-        external_command: Optional[str] = None,
+        detector: TextDetector | None = None,
+        external_command: str | None = None,
         model: str = "sttn",
-        propainter_dir: Optional[str] = None,
+        propainter_dir: str | None = None,
         detect_mode: str = "balanced",
         ocr: str = "auto",
     ):
@@ -162,21 +167,21 @@ class WipeEngine:
         self._ocr = ocr
         self._task_impl: BaseTask = _TASK_CLASSES[task](gap=gap, dual=dual)
         if task == "clean":
-            setattr(self._task_impl, "output_suffix", "clean")
+            self._task_impl.output_suffix = "clean"
         # Soft alpha seam at mask boundaries: non-zero by default so the STTN
         # blend no longer produces a hard rectangle. This is a "finished feel"
         # default, not a user-facing knob. Set to 0 only for the eval path,
         # which compares against binary ground-truth masks.
         self._task_impl.feather_radius = _DEFAULT_FEATHER_RADIUS
         self._model_loaded = False
-        self._active_cancellation: Optional[CancellationToken] = None
-        self._active_progress: Optional[ProgressCallback] = None
+        self._active_cancellation: CancellationToken | None = None
+        self._active_progress: ProgressCallback | None = None
         self._run_lock = threading.Lock()
         # Warnings from the most recent process() call (e.g. WipePlan warnings),
         # surfaced through WipeResult by run(). Reset at the start of process().
         self._last_warnings: list[str] = []
 
-    def __enter__(self) -> "WipeEngine":
+    def __enter__(self) -> WipeEngine:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
@@ -185,8 +190,8 @@ class WipeEngine:
     def run(
         self,
         request: WipeRequest,
-        on_progress: Optional[ProgressCallback] = None,
-        cancellation: Optional[CancellationToken] = None,
+        on_progress: ProgressCallback | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> WipeResult:
         """Run one structured SDK request.
 
@@ -258,7 +263,7 @@ class WipeEngine:
             self._emit_progress(ProgressEvent("complete", 1, 1), check_after=False)
             return result
         except _ProgressCallbackError as exc:
-            raise exc.cause
+            raise exc.cause  # noqa: B904 - preserve the callback exception's own cause
         except ProcessingCancelledError:
             raise
         except WipeError:
@@ -319,7 +324,7 @@ class WipeEngine:
         )
         if not request.preview and benchmark_changed:
             try:
-                with open(benchmark_path, "r", encoding="utf-8") as handle:
+                with open(benchmark_path, encoding="utf-8") as handle:
                     benchmark = json.load(handle)
             except (OSError, ValueError):
                 benchmark = {}
@@ -430,7 +435,7 @@ class WipeEngine:
 
     def process(self, video: str, mask: str | None = None,
                 output: str = "result/",
-                detector: Optional[TextDetector] = None,
+                detector: TextDetector | None = None,
                 targets: list[str] | None = None,
                 intent: str | None = None,
                 agent: str | None = None,
@@ -474,7 +479,7 @@ class WipeEngine:
             if self._model != "sttn" or self._external_command or preview:
                 raise InvalidInputError("trial_range requires STTN execution, not detection preview")
         self._last_warnings = []
-        self._active_plan: Optional[WipePlan] = None
+        self._active_plan: WipePlan | None = None
         frame_mask = None
         os.makedirs(output, exist_ok=True)
         bm: dict = {"video_path": video, "timing": {}}
@@ -534,10 +539,7 @@ class WipeEngine:
                 raise InvalidInputError("没有需要处理的区域")
 
         # Resolve mask file path for external command or normal pipeline
-        if mask is not None:
-            mask_path_saved = mask
-        else:
-            mask_path_saved = os.path.join(output, "auto_mask.png")
+        mask_path_saved = mask if mask is not None else os.path.join(output, "auto_mask.png")
 
         file_inpainter = self._resolve_file_inpainter()
         if file_inpainter is not None:
@@ -699,9 +701,9 @@ class WipeEngine:
     def plan(
         self,
         request: WipeRequest,
-        on_progress: Optional[ProgressCallback] = None,
-        cancellation: Optional[CancellationToken] = None,
-        on_candidates: Optional[Callable[[dict], None]] = None,
+        on_progress: ProgressCallback | None = None,
+        cancellation: CancellationToken | None = None,
+        on_candidates: Callable[[dict], None] | None = None,
     ) -> WipePlan:
         """Detect, build, and persist a :class:`WipePlan` without loading the model.
 
@@ -787,7 +789,7 @@ class WipeEngine:
             self._emit_progress(ProgressEvent("complete", 1, 1))
             return wipe_plan
         except _ProgressCallbackError as exc:
-            raise exc.cause
+            raise exc.cause  # noqa: B904 - preserve the callback exception's own cause
         finally:
             self._active_cancellation = None
             self._active_progress = None
@@ -817,7 +819,7 @@ class WipeEngine:
                 output_dir=output_dir,
             )
         except _ProgressCallbackError as exc:
-            raise exc.cause
+            raise exc.cause  # noqa: B904 - preserve the callback exception's own cause
         finally:
             self._active_cancellation = None
             self._active_progress = None
@@ -952,7 +954,7 @@ def remove_text(
     device: str = "auto",
     gap: int = 25,
     dual: bool = False,
-    detector: Optional[TextDetector] = None,
+    detector: TextDetector | None = None,
 ) -> str:
     """Remove hardcoded subtitles from a video. Convenience wrapper.
 

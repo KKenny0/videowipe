@@ -12,10 +12,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Callable, Mapping, Sequence
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
@@ -461,15 +461,12 @@ def build_wipe_plan(
             if effective_n_valid > 0 else 0.0
         )
 
-        if candidate_samples:
+        if candidate_samples or presence_frames:
             segs = segments_from_presence(effective_samples, presence_frames, frame_count)
             seg_note = (
                 f"{len(segs)} segment(s) from {len(presence_frames)}/"
                 f"{effective_n_valid} samples"
             )
-        elif presence_frames:
-            segs = segments_from_presence(effective_samples, presence_frames, frame_count)
-            seg_note = f"{len(segs)} segment(s) from {len(presence_frames)}/{effective_n_valid} samples"
         else:
             segs = [Segment(0, frame_count)] if frame_count > 0 else []
             seg_note = "full-video (no per-frame evidence)"
@@ -745,7 +742,7 @@ def load_wipe_plan(
     if not os.path.isfile(plan_path):
         raise InvalidInputError(f"plan not found: {plan_path}")
     plan_dir = os.path.dirname(plan_path)
-    with open(plan_path, "r", encoding="utf-8") as fh:
+    with open(plan_path, encoding="utf-8") as fh:
         data = json.load(fh)
     try:
         plan = WipePlan.from_dict(data)

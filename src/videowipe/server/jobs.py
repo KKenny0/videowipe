@@ -1,17 +1,17 @@
 """Single local execution slot and atomic, source-bound task manifests."""
 from __future__ import annotations
 
-import os
-import json
 import hashlib
+import json
 import math
+import os
 import re
 import threading
 import time
 import uuid
-from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Literal, Optional
+from pathlib import Path
+from typing import Literal
 
 from videowipe.api import CancellationToken
 from videowipe.plan import load_wipe_plan
@@ -31,41 +31,41 @@ class Job:
     warnings: list[str] = field(default_factory=list)
     input_warnings: list[str] = field(default_factory=list)
     timings: dict[str, float] = field(default_factory=dict)
-    error: Optional[str] = None
+    error: str | None = None
     selected_ids: list[str] = field(default_factory=list)
     default_selected_ids: list[str] = field(default_factory=list)
-    result_path: Optional[str] = None
-    confirmed_review: Optional[dict] = None
-    result_revision: Optional[str] = None
-    result_review_revision: Optional[int] = None
-    result_identity: Optional[dict] = None
+    result_path: str | None = None
+    confirmed_review: dict | None = None
+    result_revision: str | None = None
+    result_review_revision: int | None = None
+    result_identity: dict | None = None
     review_marks: list[dict] = field(default_factory=list)
-    reviewed_plan_path: Optional[str] = None
-    compiled_review_revision: Optional[int] = None
-    trial: Optional[dict] = None
-    trial_request: Optional[dict] = None
-    trial_path: Optional[str] = None
-    last_trial: Optional[dict] = None
-    last_trial_path: Optional[str] = None
+    reviewed_plan_path: str | None = None
+    compiled_review_revision: int | None = None
+    trial: dict | None = None
+    trial_request: dict | None = None
+    trial_path: str | None = None
+    last_trial: dict | None = None
+    last_trial_path: str | None = None
     source_sha256: str = ""
-    plan_dir: Optional[str] = None
-    draft_dir: Optional[str] = None
-    refinement_path: Optional[str] = None
+    plan_dir: str | None = None
+    draft_dir: str | None = None
+    refinement_path: str | None = None
     review_ready: bool = False
     final_plan_ready: bool = False
-    candidates_snapshot: Optional[dict] = None
+    candidates_snapshot: dict | None = None
     review_revision: int = 0
-    overrides: Optional[dict] = None
-    previous_review: Optional[dict] = None
+    overrides: dict | None = None
+    previous_review: dict | None = None
     conflicts: list[str] = field(default_factory=list)
-    intent: Optional[str] = None
+    intent: str | None = None
     failed_stage: str = "detect"
-    operation_id: Optional[str] = None
+    operation_id: str | None = None
     phase_counts: dict = field(default_factory=dict)
     completed: int = 0
     total: int = 0
-    remaining_seconds: Optional[list[float]] = None
-    device: Optional[dict] = None
+    remaining_seconds: list[float] | None = None
+    device: dict | None = None
     trial_cache: list[dict] = field(default_factory=list)
     token: CancellationToken = field(default_factory=CancellationToken, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -176,7 +176,7 @@ def publish_last(job: Job) -> None:
     atomic_json(Path(job.output_dir).parent / "last_job.json", {"id": job.id})
 
 
-def restore_last(output_base: str) -> Optional[Job]:
+def restore_last(output_base: str) -> Job | None:
     """Only import the explicit last manifest; corrupt or foreign data fails closed."""
     global _current_job
     root = Path(output_base).resolve()
@@ -236,8 +236,9 @@ def restore_last(output_base: str) -> Optional[Job]:
             if plan.source.sha256 != data["source_sha256"]:
                 raise ValueError("plan source mismatch")
             if overrides:
-                from videowipe.server.review import compile_review
                 from copy import deepcopy
+
+                from videowipe.server.review import compile_review
                 compile_review(deepcopy(plan), **overrides, allow_empty=True)
                 known = {track.id for track in plan.tracks}
                 if set(overrides["selected_ids"]) - known:
@@ -320,7 +321,7 @@ def reserve_job(job: Job) -> None:
         _current_job = job
 
 
-_current_job: Optional[Job] = None
+_current_job: Job | None = None
 _current_lock = threading.Lock()
 JOBS: dict[str, Job] = {}
 
@@ -358,12 +359,12 @@ def release_job(job_id: str | None = None) -> None:
             _current_job = None
 
 
-def get_current_job() -> Optional[Job]:
+def get_current_job() -> Job | None:
     with _current_lock:
         return _current_job
 
 
-def cancel_current_job() -> Optional[Job]:
+def cancel_current_job() -> Job | None:
     """Release the current slot when a preview is waiting for user input."""
     job = get_current_job()
     if job is None:
@@ -381,7 +382,7 @@ def cancel_current_job() -> Optional[Job]:
     return job
 
 
-def get_job(job_id: str) -> Optional[Job]:
+def get_job(job_id: str) -> Job | None:
     return JOBS.get(job_id)
 
 

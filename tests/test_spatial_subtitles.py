@@ -8,12 +8,23 @@ import pytest
 
 from videowipe.detect import TextBox
 from videowipe.errors import InvalidInputError
-from videowipe.plan import (MaskAsset, Segment, Source, TemporalResolution, Track,
-                           WipePlan, execution_masks, is_temporal, load_wipe_plan,
-                           save_wipe_plan, validate_plan, _spatial_mask)
+from videowipe.plan import (
+    MaskAsset,
+    Segment,
+    Source,
+    TemporalResolution,
+    Track,
+    WipePlan,
+    _spatial_mask,
+    execution_masks,
+    is_temporal,
+    load_wipe_plan,
+    save_wipe_plan,
+    validate_plan,
+)
 from videowipe.planning import _add_spatial_segments, refine_temporal_presence
-from videowipe.server.review import compile_review
 from videowipe.server.app import _trial_key
+from videowipe.server.review import compile_review
 
 
 def local_plan():
@@ -65,15 +76,21 @@ def test_local_masks_roundtrip_review_protection_and_cache_key(tmp_path):
     lambda p: p.tracks[0].mask.fill(1),
 ])
 def test_local_mask_rejects_ambiguous_or_unbounded_evidence(mutation):
-    plan = local_plan(); mutation(plan)
-    with pytest.raises(InvalidInputError): validate_plan(plan)
+    plan = local_plan()
+    mutation(plan)
+    with pytest.raises(InvalidInputError):
+        validate_plan(plan)
 
 
 def test_dense_detections_are_scoped_to_current_frame_and_subtitle():
     from videowipe.detect import TextBox
     from videowipe.planning import _add_spatial_segments
-    plan = local_plan(); plan.tracks[0].bbox = (1, 3, 18, 8)
-    box = lambda x, y: TextBox(np.array([[x,y],[x+2,y],[x+2,y+1],[x,y+1]]), .9)
+    plan = local_plan()
+    plan.tracks[0].bbox = (1, 3, 18, 8)
+
+    def box(x, y):
+        return TextBox(np.array([[x,y],[x+2,y],[x+2,y+1],[x,y+1]]), .9)
+
     result = SimpleNamespace(frame_shape=(10, 20), candidates=[
         SimpleNamespace(id='c1', type='subtitle', detector_backed=True)],
         sampled_frame_boxes={0: [box(2, 4), box(12, 0)], 1: [box(2, 4)], 2: []})
@@ -86,9 +103,13 @@ def test_dense_detections_are_scoped_to_current_frame_and_subtitle():
 def test_height_stabilization_keeps_current_width_and_stops_at_gaps():
     from videowipe.detect import TextBox
     from videowipe.planning import _add_spatial_segments
-    plan = local_plan(); plan.source = Source('x.mp4', 'a'*64, 400, 200, 8, 6)
+    plan = local_plan()
+    plan.source = Source('x.mp4', 'a'*64, 400, 200, 8, 6)
     plan.tracks[0].bbox = (30, 90, 180, 145)
-    box = lambda x1,y1,x2,y2: TextBox(np.array([[x1,y1],[x2,y1],[x2,y2],[x1,y2]]), .9)
+
+    def box(x1, y1, x2, y2):
+        return TextBox(np.array([[x1,y1],[x2,y1],[x2,y2],[x1,y2]]), .9)
+
     result = SimpleNamespace(frame_shape=(200, 400), candidates=[
         SimpleNamespace(id='c1', type='subtitle', detector_backed=True)],
         sampled_frame_boxes={0: [box(50,100,150,130)], 1: [box(80,105,130,125)],
@@ -104,9 +125,11 @@ def test_height_stabilization_keeps_current_width_and_stops_at_gaps():
 def test_web_actual_mask_replays_local_evidence_and_rejects_stale_revision(tmp_path, monkeypatch):
     import cv2
     from fastapi.testclient import TestClient
+
     from videowipe.server import app as web
     from videowipe.server.jobs import Job
-    plan = local_plan(); save_wipe_plan(plan, str(tmp_path))
+    plan = local_plan()
+    save_wipe_plan(plan, str(tmp_path))
     job = Job('a'*32, str(tmp_path/'x.mp4'), str(tmp_path),
               reviewed_plan_path=str(tmp_path/'wipe_plan.json'), compiled_review_revision=2,
               review_revision=2, final_plan_ready=True)
@@ -126,12 +149,14 @@ def test_web_actual_mask_replays_local_evidence_and_rejects_stale_revision(tmp_p
 
 def test_interpolated_boundary_frames_are_checked_but_known_empty_frames_stay_empty(tmp_path):
     import cv2
+
     from videowipe.detect import TextBox
     from videowipe.planning import _add_spatial_segments
     plan = local_plan()
     video = tmp_path/'boundary.mp4'
     writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'mp4v'), 1, (20, 10))
-    for _ in range(6): writer.write(np.zeros((10, 20, 3), np.uint8))
+    for _ in range(6):
+        writer.write(np.zeros((10, 20, 3), np.uint8))
     writer.release()
     box = TextBox(np.array([[3,3],[8,3],[8,6],[3,6]]), .9)
     calls = []
@@ -164,6 +189,7 @@ def test_descender_outline_requires_local_white_glyph_evidence():
 
 def test_descender_evidence_reaches_saved_plan_core(tmp_path):
     import cv2
+
     from videowipe.detect import TextBox
     from videowipe.planning import _add_spatial_segments
     video = tmp_path/'outline.avi'
@@ -175,10 +201,12 @@ def test_descender_evidence_reaches_saved_plan_core(tmp_path):
     for _ in range(6):
         writer.write(frame)
     writer.release()
-    plan = local_plan(); plan.source = Source('outline.avi','a'*64,80,40,25,6)
+    plan = local_plan()
+    plan.source = Source('outline.avi','a'*64,80,40,25,6)
     plan.tracks[0].bbox = (10,10,70,22)
     box = TextBox(np.array([[30,14],[34,14],[34,18],[30,18]]), .9)
-    evidence = {i:[] for i in range(6)}; evidence[0] = [box]
+    evidence = {i:[] for i in range(6)}
+    evidence[0] = [box]
     result = SimpleNamespace(frame_shape=(40,80), candidates=[
         SimpleNamespace(id='c1',type='subtitle',detector_backed=True)],sampled_frame_boxes=evidence)
     _add_spatial_segments(plan,result,video_path=str(video))
@@ -259,6 +287,7 @@ def test_leading_glyph_extension_recovers_clipped_first_letter():
 
 def test_leading_glyph_evidence_reaches_saved_plan_core(tmp_path):
     import cv2
+
     from videowipe.detect import TextBox
     from videowipe.planning import _add_spatial_segments
     video = tmp_path/'leading.avi'
@@ -573,7 +602,7 @@ def test_boundary_zone_probe_stops_on_empty_frames(tmp_path):
     video = tmp_path / 'late-empty.avi'
     writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'FFV1'), 8, (400, 200))
     assert writer.isOpened()
-    for i in range(8):
+    for _i in range(8):
         writer.write(np.full((200, 400, 3), 60, np.uint8))
     writer.release()
     plan = _gap_plan([Segment(3, 6)])
@@ -736,8 +765,9 @@ def test_gap_recovery_failure_stays_negative_on_repeat(tmp_path):
 
 
 def test_recovery_does_not_swallow_cancellation(tmp_path):
-    from videowipe.errors import ProcessingCancelledError
     import pytest
+
+    from videowipe.errors import ProcessingCancelledError
     video = tmp_path / 'cancel.avi'
     _flash_video(video, frames=9)
     class Detector:

@@ -1,63 +1,63 @@
 """FastAPI app for the local-first videowipe web UI."""
 from __future__ import annotations
 
-import json
 import hashlib
+import itertools
+import json
 import math
 import mimetypes
-import re
-import uuid
 import os
+import re
 import subprocess
 import threading
 import time
 import unicodedata
-from pathlib import Path
+import uuid
+from contextlib import asynccontextmanager, contextmanager, suppress
 from fractions import Fraction
-from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, StrictInt
+from starlette.background import BackgroundTask
 
 from videowipe.api import CancellationToken, ProgressEvent, WipeRequest
 from videowipe.engine import WipeEngine
 from videowipe.errors import InvalidInputError, ProcessingCancelledError
 from videowipe.plan import (
     JSON_FILENAME,
+    execution_masks,
     load_wipe_plan,
     save_wipe_plan,
-    validate_plan,
-    execution_masks,
 )
-from videowipe.server.review import compile_review, seconds_to_frames, review_windows
 from videowipe.server.jobs import (
     Job,
     JobBusy,
     JobNotCancellable,
+    atomic_json,
     cancel_current_job,
+    contained_path,
     create_job,
     get_current_job,
     get_job,
+    publish_last,
+    relative_path,
     release_job,
     reserve_job,
     restore_last,
-    publish_last,
     source_hash,
-    relative_path,
-    contained_path,
-    atomic_json,
 )
+from videowipe.server.review import compile_review, review_windows, seconds_to_frames
+
 
 @asynccontextmanager
 async def _lifespan(_app):
-    try:
+    # /jobs/current returns the concrete recovery error to the UI.
+    with suppress(OSError, ValueError, KeyError, TypeError, InvalidInputError):
         restore_last(_jobs_root())
-    except (OSError, ValueError, KeyError, TypeError, InvalidInputError):
-        pass  # /jobs/current returns the concrete recovery error to the UI.
     yield
 
 
@@ -159,10 +159,10 @@ def _update_progress(job: Job, event: ProgressEvent) -> None:
             job.progress_samples = job.progress_samples[-32:]
             samples = job.progress_samples
             if len(samples) >= 4:
-                steps = [n1 - n0 for (_, n0, _), (_, n1, _) in zip(samples, samples[1:]) if n1 > n0]
+                steps = [n1 - n0 for (_, n0, _), (_, n1, _) in itertools.pairwise(samples) if n1 > n0]
                 comparable = max(set(steps), key=steps.count) if steps else 0
                 rates = [(t1 - t0) / (n1 - n0)
-                         for (t0, n0, _), (t1, n1, message) in zip(samples, samples[1:])
+                         for (t0, n0, _), (t1, n1, message) in itertools.pairwise(samples)
                          if n1 > n0 and n1 - n0 == comparable
                          and message == event.message and message not in (None, "bands=0")]
                 job.remaining_seconds = None
@@ -455,8 +455,8 @@ async def create(
 ):
     try:
         job = create_job(output_base=_jobs_root())
-    except JobBusy:
-        raise HTTPException(status_code=409, detail="server busy, wait for current job")
+    except JobBusy as exc:
+        raise HTTPException(status_code=409, detail="server busy, wait for current job") from exc
 
     original_filename = _display_filename(video.filename)
     suffix = Path(original_filename).suffix.lower()
@@ -483,7 +483,7 @@ async def create(
         return job.snapshot()
     except Exception as exc:
         _set_error(job, exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.get("/jobs/current")
@@ -504,7 +504,7 @@ def cancel_current():
     try:
         job = cancel_current_job()
     except JobNotCancellable as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     pointer = Path(_jobs_root()) / "last_job.json"
     if pointer.exists():
         atomic_json(pointer, {"id": None})
@@ -534,7 +534,7 @@ def preview(job_id: str):
     try:
         candidates = _load_candidates(job)
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     plan = load_wipe_plan(str(_plan_path(job)))
     by_id = {candidate["id"]: candidate for candidate in candidates}
     tracks = []
@@ -685,8 +685,8 @@ def _reserve_execution(job: Job, body: ConfirmRequest, stage: str):
         raise HTTPException(status_code=409, detail="selected target evidence changed; review required")
     try:
         reserve_job(job)
-    except JobBusy:
-        raise HTTPException(status_code=409, detail="server busy, wait for current job")
+    except JobBusy as exc:
+        raise HTTPException(status_code=409, detail="server busy, wait for current job") from exc
     job.token = CancellationToken()
     job.phase_counts = {}
     job.operation_id = body.operation_id

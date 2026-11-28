@@ -10,7 +10,6 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import resource
 import socket
 import statistics
@@ -19,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from pathlib import Path
 
 import cv2
 import httpx
@@ -59,9 +59,10 @@ def package_identity():
 def serve(args):
     """Test-only counters; these routes never enter the distributed app."""
     import uvicorn
-    from videowipe.server import app as web
-    from videowipe.inpainters import sttn
+
     from videowipe.detect import DBNetDetector
+    from videowipe.inpainters import sttn
+    from videowipe.server import app as web
     os.environ["VIDEOWIPE_JOBS_DIR"] = str(args.output / args.serve / "jobs")
     implementation = package_identity()
     calls = 0
@@ -206,10 +207,11 @@ def journey(client, label, name, video, repetition, cold, output):
 def revision_acceptance(args):
     """Paired SDK exports from automatic plans; hash actual frames before FFmpeg."""
     from copy import deepcopy
+
     from videowipe import WipeEngine, WipeRequest
-    from videowipe.plan import save_wipe_plan, execution_masks
-    from videowipe.server.review import compile_review
     from videowipe.inpainters import sttn
+    from videowipe.plan import execution_masks, save_wipe_plan
+    from videowipe.server.review import compile_review
     implementation = package_identity()
     calls = 0
     original_prediction, original_blend = sttn._process_segment, sttn._blend_frame_regions
@@ -378,9 +380,9 @@ def main():
                         client.get("/jobs/current").raise_for_status()
                         client.delete("/jobs/current").raise_for_status()
                         break
-                    except httpx.HTTPError:
+                    except httpx.HTTPError as exc:
                         if process.poll() is not None or time.monotonic() > deadline:
-                            raise RuntimeError(f"{label} service failed; inspect its log")
+                            raise RuntimeError(f"{label} service failed; inspect its log") from exc
                         time.sleep(0.1)
             for name, video in samples:
                 for repetition in range(args.repeat):
@@ -407,7 +409,7 @@ def main():
         for name, _ in samples:
             before = [row for row in rows["baseline"] if row["sample"] == name]
             after = [row for row in rows["current"] if row["sample"] == name]
-            for a, b in zip(before, after):
+            for a, b in zip(before, after, strict=False):
                 assert a["source"]["sha256"] == b["source"]["sha256"]
                 assert a["execution_evidence_sha256"] == b["execution_evidence_sha256"]
                 assert a["runtime"] == b["runtime"]

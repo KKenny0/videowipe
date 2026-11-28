@@ -444,7 +444,7 @@ def test_save_load_roundtrip_preserves_plan_and_masks(tmp_path):
     assert by_id["c1"].action == "remove"
     assert by_id["c2"].action == "keep"
     # masks pixel-identical after round-trip
-    for orig, got in zip(plan.tracks, loaded.tracks):
+    for orig, got in zip(plan.tracks, loaded.tracks, strict=False):
         assert np.array_equal(np.asarray(orig.mask).squeeze(), np.asarray(got.mask).squeeze())
 
 
@@ -459,7 +459,7 @@ def test_signed_mask_roundtrip_preserves_execution_projection(tmp_path):
     json_path, _ = save_wipe_plan(plan, str(tmp_path))
     loaded = load_wipe_plan(json_path)
 
-    assert all(np.array_equal(a, b) for a, b in zip(before, execution_masks(loaded)))
+    assert all(np.array_equal(a, b) for a, b in zip(before, execution_masks(loaded), strict=False))
 
 
 def test_legacy_refined_plan_entrypoint_delegates_with_loaded_actions(monkeypatch):

@@ -578,7 +578,7 @@ def test_clean_detection_classifies_text_targets(tmp_path):
     types = {candidate.type for candidate in result.candidates}
 
     assert {"subtitle", "timestamp", "watermark", "scene_text"} <= types
-    scene_text = [candidate for candidate in result.candidates if candidate.type == "scene_text"][0]
+    scene_text = next(candidate for candidate in result.candidates if candidate.type == "scene_text")
     assert scene_text.default_remove is False
 
 
@@ -2008,7 +2008,7 @@ def test_blend_frame_regions_matches_whole_frame_float_reference():
     mask[8:18, 8:28] = rng.random((10, 20, 1), dtype=np.float32)
 
     reference = frame.astype(np.float32)
-    for (start, end), comp in zip(modes, comps):
+    for (start, end), comp in zip(modes, comps, strict=False):
         alpha = mask[start:end]
         reference[start:end] = (
             alpha * comp + (1.0 - alpha) * reference[start:end]
@@ -2149,7 +2149,7 @@ def test_sttn_preserves_model_input_before_preprocess(
 
     assert len(captured) == (2 if temporal else len(frames))
     assert inference_reader.index == len(frames)
-    for source, model_input in zip(frames, captured):
+    for source, model_input in zip(frames, captured, strict=False):
         expected = cv2.resize(
             source, (640, 120), interpolation=cv2.INTER_LINEAR,
         ).astype(np.float32)

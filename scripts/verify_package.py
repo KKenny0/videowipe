@@ -7,7 +7,6 @@ import tarfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
-
 REQUIRED_WHEEL_SUFFIXES = {
     "videowipe/__init__.py",
     "videowipe/api.py",

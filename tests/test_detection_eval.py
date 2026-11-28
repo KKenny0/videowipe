@@ -300,8 +300,8 @@ def test_decision_manifest_validation(tmp_path, kind):
     with pytest.raises(
         expected_error,
         match=(
-            "unique id|unknown video|every object action|remove or keep|"
-            "unsupported target|non-empty string|must be an object"
+            r"unique id|unknown video|every object action|remove or keep|"
+            r"unsupported target|non-empty string|must be an object"
         ),
     ):
         module._load_decision_manifest(str(manifest), str(tmp_path))
@@ -683,7 +683,7 @@ def test_annotation_validation_failures(tmp_path, kind):
         indexed = np.zeros((7, 12), dtype=np.uint8)
     manifest = _write_manifest(tmp_path, indexed)
     _fake_detector(module, np.zeros((8, 12), dtype=bool))
-    with pytest.raises(ValueError, match="unknown object IDs|shape mismatch"):
+    with pytest.raises(ValueError, match=r"unknown object IDs|shape mismatch"):
         module.evaluate_fact_baseline(
             str(tmp_path), str(manifest), str(tmp_path / "report.json"), str(tmp_path / "previews")
         )
@@ -696,7 +696,7 @@ def test_manifest_rejects_escape_paths_and_symlinks(tmp_path):
     payload = json.loads(manifest.read_text())
     payload["videos"][0]["file"] = "../outside.mp4"
     manifest.write_text(json.dumps(payload))
-    with pytest.raises(ValueError, match="parent traversal|escapes"):
+    with pytest.raises(ValueError, match=r"parent traversal|escapes"):
         module._load_fact_manifest(str(manifest), str(tmp_path))
 
     payload["videos"][0]["file"] = "sample.mp4"

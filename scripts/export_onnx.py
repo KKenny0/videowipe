@@ -13,12 +13,12 @@ Requires: pip install torch onnx
 """
 import argparse
 import os
+import sys
 
 import numpy as np
 import torch
 
 # Allow running from project root without installing the package
-import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from videowipe.models.sttn import InpaintGenerator
@@ -146,7 +146,7 @@ def validate(model, output_dir: str, device: str = "cpu"):
     def _mae(a, b):
         return np.abs(a - b).mean()
 
-    print(f"\nValidation (MAE):")
+    print("\nValidation (MAE):")
     print(f"  encoder:     {_mae(pt_enc, onnx_enc):.6f}")
     print(f"  transformer: {_mae(pt_trans, onnx_trans):.6f}")
     print(f"  decoder:     {_mae(pt_dec, onnx_dec):.6f}")

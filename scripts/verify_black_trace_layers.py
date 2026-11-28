@@ -3,15 +3,16 @@
 PYTHONPATH=src python scripts/verify_black_trace_layers.py
 The full-alpha ROI is a diagnostic counterfactual, never a production mask.
 """
+import hashlib
 import json
 from pathlib import Path
-import hashlib
 
 import cv2
 import numpy as np
+
 from videowipe import WipeEngine
-from videowipe.plan import load_wipe_plan, execution_masks
 from videowipe.inpainters import sttn
+from videowipe.plan import execution_masks, load_wipe_plan
 
 
 def main():

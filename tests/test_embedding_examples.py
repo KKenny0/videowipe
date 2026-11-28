@@ -9,7 +9,6 @@ import pytest
 
 from videowipe import InpaintOutcome, WipeEngine, register_inpainter
 
-
 EXAMPLES = Path(__file__).parents[1] / "examples"
 
 

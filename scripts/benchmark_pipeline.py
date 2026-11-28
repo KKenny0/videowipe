@@ -154,7 +154,7 @@ def _benchmark_video(
     if result is None:
         bm_path = os.path.join(output_dir, "benchmark.json")
         if os.path.exists(bm_path):
-            with open(bm_path, "r", encoding="utf-8") as fh:
+            with open(bm_path, encoding="utf-8") as fh:
                 result = json.load(fh)
             result["mask_source"] = mask_source_label
         else:

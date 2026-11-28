@@ -13,8 +13,8 @@ from fastapi.testclient import TestClient
 from videowipe.api import ProgressEvent, WipeResult
 from videowipe.cli import _build_parser
 from videowipe.plan import build_wipe_plan, compute_source, load_wipe_plan, save_wipe_plan
-from videowipe.server import jobs
 from videowipe.server import app as server_app
+from videowipe.server import jobs
 
 
 def _write_test_video(path, width=96, height=64, frames=8):
@@ -374,7 +374,6 @@ def test_confirm_bbox_override_replaces_only_edited_track_mask(client, tmp_path)
     _write_test_video(video)
     job_id = _post_video(test_client, video).json()["id"]
     _wait_for_state(test_client, job_id, "preview_ready")
-    job_dir = tmp_path / "jobs" / job_id
     before = load_wipe_plan(str(Path(jobs.get_job(job_id).plan_dir) / "wipe_plan.json"))
     before_sha = before.mask_asset.sha256
     c2_before = next(track for track in before.tracks if track.id == "c2").mask.copy()
@@ -421,7 +420,6 @@ def test_invalid_bbox_override_keeps_plan_unchanged(
     _write_test_video(video)
     job_id = _post_video(test_client, video).json()["id"]
     _wait_for_state(test_client, job_id, "preview_ready")
-    job_dir = tmp_path / "jobs" / job_id
     plan_path = Path(jobs.get_job(job_id).plan_dir) / "wipe_plan.json"
     mask_path = plan_path.parent / "wipe_plan_masks.npz"
     before = (plan_path.read_bytes(), mask_path.read_bytes())
@@ -689,6 +687,7 @@ def test_trial_rejects_invalid_inputs(client, tmp_path, body, code):
 
 def test_trial_serializes_work_and_rejects_inactive_interval(client, tmp_path, monkeypatch):
     import threading
+
     from videowipe.plan import Segment
     test_client, fake = client
     video = tmp_path / "source.mp4"
@@ -1226,7 +1225,8 @@ state="pending";missing=true;first.onerror();await settle();assert.equal(first.c
 
 def test_revision_protection_mask_restore_and_result_marks(client, tmp_path):
     test_client, fake = client
-    video = tmp_path / 'revision.mp4'; _write_test_video(video)
+    video = tmp_path / 'revision.mp4'
+    _write_test_video(video)
     job_id = _post_video(test_client, video).json()['id']
     ready = _wait_for_state(test_client, job_id, 'preview_ready')
     edits = {'selected_ids': ['c1'], 'bbox_overrides': {},
@@ -1234,7 +1234,8 @@ def test_revision_protection_mask_restore_and_result_marks(client, tmp_path):
              'protections': [{'id': 'p_one', 'bbox': [20, 45, 30, 63], 'segments': [[0, 1], [7, 8]]}]}
     saved = test_client.patch(f'/jobs/{job_id}/review', json={'expected_revision': ready['review_revision'], 'overrides': edits})
     assert saved.status_code == 200
-    snapshot = saved.json(); revision = snapshot['review_revision']
+    snapshot = saved.json()
+    revision = snapshot['review_revision']
     assert snapshot['overrides']['segment_overrides']['c1'] == [[0, 8]]
     response = test_client.get(f'/jobs/{job_id}/mask?revision={revision}&frame_index=0')
     assert response.status_code == 200
@@ -1257,7 +1258,8 @@ def test_revision_protection_mask_restore_and_result_marks(client, tmp_path):
     assert newer['result_revision'] != done['result_revision']
     assert newer['review_marks'] == [{'frame_index': 3, 'status': 'issue'}]
     assert Path(old_result).is_file()
-    jobs.JOBS.clear(); jobs._current_job = None
+    jobs.JOBS.clear()
+    jobs._current_job = None
     restored = test_client.get('/jobs/current').json()
     assert restored['result_revision'] == newer['result_revision']
     assert restored['overrides']['protections'] == edits['protections']
@@ -1266,7 +1268,8 @@ def test_revision_protection_mask_restore_and_result_marks(client, tmp_path):
 
 def test_empty_effective_removal_and_invalid_edits_do_not_execute(client, tmp_path):
     test_client, fake = client
-    video = tmp_path / 'empty.mp4'; _write_test_video(video)
+    video = tmp_path / 'empty.mp4'
+    _write_test_video(video)
     job_id = _post_video(test_client, video).json()['id']
     _wait_for_state(test_client, job_id, 'preview_ready')
     edits = {'selected_ids': ['c1'], 'protections': [
@@ -1280,16 +1283,19 @@ def test_empty_effective_removal_and_invalid_edits_do_not_execute(client, tmp_pa
         assert response.status_code in (400, 422)
     assert test_client.post(f'/jobs/{job_id}/confirm', json={}).status_code == 200
     _wait_for_state(test_client, job_id, 'done')
-    directory = Path(jobs.get_job(job_id).output_dir) / 'predictions'; directory.mkdir()
+    directory = Path(jobs.get_job(job_id).output_dir) / 'predictions'
+    directory.mkdir()
     (directory / ('a'*64 + '.npz')).write_bytes(b'cache')
     (directory / 'keep.txt').write_text('unrelated')
-    temporary = directory / ('.' + 'b'*32 + '.tmp'); temporary.write_bytes(b'orphan')
+    temporary = directory / ('.' + 'b'*32 + '.tmp')
+    temporary.write_bytes(b'orphan')
     assert test_client.delete(f'/jobs/{job_id}/prediction-cache').status_code == 200
     assert (directory / 'keep.txt').is_file() and not list(directory.glob('*.npz')) and not temporary.exists()
 
 
 def test_editor_seconds_roundtrip_preserves_frame_boundaries():
     from types import SimpleNamespace
+
     from videowipe.server.review import seconds_to_frames
     for fps in (25, 29.97, 30000/1001):
         source = SimpleNamespace(fps=fps, frame_count=1000)

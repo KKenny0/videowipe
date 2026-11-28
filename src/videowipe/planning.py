@@ -1,18 +1,19 @@
 """Internal clean planning: request -> reviewable draft -> deterministic plan."""
 from __future__ import annotations
 
+import json
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-import json
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any
 
-import numpy as np
 import cv2
+import numpy as np
 
 from videowipe.detect import (
-    CleanDetectionResult,
     CleanCandidate,
+    CleanDetectionResult,
     TextBox,
     _bbox,
     _contrast_recovered_boxes,
@@ -26,8 +27,7 @@ from videowipe.detect import (
     select_clean_candidates,
 )
 from videowipe.errors import ProcessingCancelledError
-from videowipe.plan import (Segment, Source, WipePlan, build_wipe_plan, compute_source,
-                            validate_plan, _spatial_mask)
+from videowipe.plan import Segment, Source, WipePlan, _spatial_mask, build_wipe_plan, compute_source, validate_plan
 
 
 @dataclass(frozen=True)
@@ -366,7 +366,7 @@ def _leading_extensions(frame, boxes, min_x):
     """
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     extra = []
-    for x1, y1, x2, y2 in boxes:
+    for x1, y1, _x2, y2 in boxes:
         left = max(int(min_x), x1 - max(12, (y2 - y1 + 1) // 2))
         if left >= x1:
             continue
@@ -526,7 +526,7 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
                 or (selected_ids is not None and track.id not in selected_ids)):
             continue
         segs = sorted(track.segments, key=lambda s: s.start)
-        for a, b in zip(segs, segs[1:]):
+        for a, b in pairwise(segs):
             gap = b.start - a.end  # number of frames in the gap
             if 0 < gap <= radius * 2:
                 gap_frames.update(range(a.end, b.start))
