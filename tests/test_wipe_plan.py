@@ -949,7 +949,7 @@ def test_load_rejects_sidecar_symlink_to_outside(tmp_path):
     outside = tmp_path.parent / "outside_stolen.npz"
     shutil.move(str(npz), str(outside))
     os.symlink(str(outside), str(npz))
-    with pytest.raises(InvalidInputError, match="escapes plan directory"):
+    with pytest.raises(InvalidInputError, match="unsafe plan-relative path"):
         load_wipe_plan(str(tmp_path / JSON_FILENAME))
 
 
@@ -959,6 +959,6 @@ def test_save_rejects_preexisting_escaping_symlink(tmp_path):
     outside.write_bytes(b"do-not-overwrite")
     (tmp_path / MASK_FILENAME).symlink_to(str(outside))
     plan = _plan_with_two_tracks()
-    with pytest.raises(InvalidInputError, match="escapes plan directory"):
+    with pytest.raises(InvalidInputError, match="unsafe plan-relative path"):
         save_wipe_plan(plan, str(tmp_path))
     assert outside.read_bytes() == b"do-not-overwrite"

@@ -487,13 +487,13 @@ def test_propainter_factory_omits_dir_flag_when_unset():
 
 
 def test_propainter_factory_preserves_directory_with_spaces(tmp_path):
-    from videowipe.external import _split_command
+    from videowipe._infra import split_command
 
     propainter_dir = tmp_path / "Pro Painter"
     inpainter = get_registry().create(
         "propainter", propainter_dir=str(propainter_dir)
     )
-    argv = _split_command(inpainter.command)
+    argv = split_command(inpainter.command)
 
     assert argv[-2:] == ["--propainter-dir", str(propainter_dir)]
 
@@ -1039,7 +1039,7 @@ def test_persistent_center_title_without_adjacent_graphic_stays_scene_text(tmp_p
     assert any(item.type == "watermark" for item in targeted.candidates)
 
 
-def test_clean_timestamp_target_warns_when_detector_has_no_text(tmp_path, capsys):
+def test_clean_timestamp_target_warns_when_detector_has_no_text(tmp_path, caplog):
     video = tmp_path / "input.mp4"
     output = tmp_path / "result"
     _write_test_video(video)
@@ -1064,7 +1064,7 @@ def test_clean_timestamp_target_warns_when_detector_has_no_text(tmp_path, capsys
     finally:
         engine.cleanup()
 
-    assert "Timestamp detection requires recognized text content" in capsys.readouterr().out
+    assert "Timestamp detection requires recognized text content" in caplog.text
 
 
 def test_local_agent_selector_returns_valid_ids(monkeypatch):
@@ -1817,12 +1817,12 @@ def test_engine_sets_nonzero_feather_radius_by_default():
     """WipeEngine applies a non-zero feather_radius to its task impl so the
     STTN blend produces a soft seam in the default run path (the eval path
     opts out by passing feather_radius=0 explicitly)."""
-    from videowipe.engine import _DEFAULT_FEATHER_RADIUS
+    from videowipe._config import DEFAULT_FEATHER_RADIUS
 
     engine = WipeEngine(task="detext")
     try:
-        assert _DEFAULT_FEATHER_RADIUS > 0
-        assert engine._task_impl.feather_radius == _DEFAULT_FEATHER_RADIUS
+        assert DEFAULT_FEATHER_RADIUS > 0
+        assert engine._task_impl.feather_radius == DEFAULT_FEATHER_RADIUS
     finally:
         engine.cleanup()
 

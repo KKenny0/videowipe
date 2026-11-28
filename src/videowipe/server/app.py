@@ -6,7 +6,6 @@ import itertools
 import json
 import math
 import mimetypes
-import os
 import re
 import subprocess
 import threading
@@ -24,6 +23,16 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, StrictInt
 from starlette.background import BackgroundTask
 
+from videowipe._config import (
+    MAX_PROTECTION_REGIONS,
+    MAX_REVIEW_MARKS,
+    MAX_SEGMENTS_PER_TRACK,
+    STTN_BAND_RATIO,
+    TRIAL_CACHE_MAX_BYTES,
+    TRIAL_CACHE_MAX_ENTRIES,
+    get_jobs_dir,
+)
+from videowipe._infra import atomic_write_bytes, atomic_write_json, safe_child_path, sha256_file
 from videowipe.api import CancellationToken, ProgressEvent, WipeRequest
 from videowipe.engine import WipeEngine
 from videowipe.errors import InvalidInputError, ProcessingCancelledError
@@ -37,9 +46,7 @@ from videowipe.server.jobs import (
     Job,
     JobBusy,
     JobNotCancellable,
-    atomic_json,
     cancel_current_job,
-    contained_path,
     create_job,
     get_current_job,
     get_job,
@@ -48,7 +55,6 @@ from videowipe.server.jobs import (
     release_job,
     reserve_job,
     restore_last,
-    source_hash,
 )
 from videowipe.server.review import compile_review, review_windows, seconds_to_frames
 
@@ -57,7 +63,7 @@ from videowipe.server.review import compile_review, review_windows, seconds_to_f
 async def _lifespan(_app):
     # /jobs/current returns the concrete recovery error to the UI.
     with suppress(OSError, ValueError, KeyError, TypeError, InvalidInputError):
-        restore_last(_jobs_root())
+        restore_last(get_jobs_dir())
     yield
 
 
@@ -70,7 +76,7 @@ _engine_lock = threading.Lock()
 class ProtectionRequest(BaseModel):
     id: str = Field(pattern=r"^p_[a-zA-Z0-9_-]{1,64}$")
     bbox: tuple[StrictInt, StrictInt, StrictInt, StrictInt]
-    segments: list[tuple[StrictInt, StrictInt]] = Field(min_length=1, max_length=512)
+    segments: list[tuple[StrictInt, StrictInt]] = Field(min_length=1, max_length=MAX_SEGMENTS_PER_TRACK)
 
 
 class ConfirmRequest(BaseModel):
@@ -83,7 +89,7 @@ class ConfirmRequest(BaseModel):
 
 
     segment_overrides: dict[str, list[tuple[StrictInt, StrictInt]]] | None = None
-    protections: list[ProtectionRequest] | None = Field(default=None, max_length=64)
+    protections: list[ProtectionRequest] | None = Field(default=None, max_length=MAX_PROTECTION_REGIONS)
 
 
 class TrialRequest(ConfirmRequest):
@@ -103,10 +109,6 @@ class RetryRequest(BaseModel):
 class PlaybackRequest(BaseModel):
     lease_id: str = Field(min_length=1, max_length=128)
     trial_id: str | None = None
-
-
-def _jobs_root() -> str:
-    return os.environ.get("VIDEOWIPE_JOBS_DIR", "jobs")
 
 
 def _web_index() -> Path:
@@ -202,7 +204,7 @@ def _display_filename(name: str | None) -> str:
 def _job_path(job: Job, path: str | Path) -> Path:
     root = Path(job.output_dir).resolve()
     resolved = Path(path).resolve()
-    if not root.is_relative_to(Path(_jobs_root()).resolve()) or not resolved.is_relative_to(root):
+    if not root.is_relative_to(Path(get_jobs_dir()).resolve()) or not resolved.is_relative_to(root):
         raise HTTPException(status_code=409, detail="media path escapes the job")
     return resolved
 
@@ -356,7 +358,7 @@ def _retained_marks(job, plan):
     from videowipe.inpainters.sttn import get_inpaint_mode
     old_union, old_frame = execution_masks(old, radius)
     new_union, new_frame = execution_masks(plan, radius)
-    split = int(plan.source.width * 3 / 16)
+    split = int(plan.source.width * STTN_BAND_RATIO)
     if get_inpaint_mode(plan.source.height, split, old_union) != get_inpaint_mode(plan.source.height, split, new_union):
         return []
     return [mark for mark in job.review_marks if mark['status'] == 'issue' and np.array_equal(
@@ -421,7 +423,7 @@ def mark_result(job_id: str, body: ResultMarkRequest):
         if body.frame_index >= plan.source.frame_count:
             raise HTTPException(status_code=400, detail='frame outside result')
         marks = [m for m in job.review_marks if m['frame_index'] != body.frame_index]
-        if len(marks) >= 512:
+        if len(marks) >= MAX_REVIEW_MARKS:
             raise HTTPException(status_code=400, detail='too many review markers')
         marks.append({'frame_index': body.frame_index, 'status': body.status})
         job.commit(review_marks=marks)
@@ -438,7 +440,7 @@ def clear_prediction_cache(job_id: str):
             raise HTTPException(status_code=409, detail='wait for processing to finish')
         directory = _owned_cache_path(job, 'predictions')
         for path in directory.glob('*'):
-            if re.fullmatch(r'(?:[0-9a-f]{64}\.npz|\.[0-9a-f]{32}\.tmp)', path.name):
+            if re.fullmatch(r'(?:[0-9a-f]{64}\.npz|\.(?:[0-9a-f]{64}\.npz\.)?[0-9a-f]{32}\.tmp)', path.name):
                 _owned_cache_path(job, f'predictions/{path.name}').unlink()
     return {'cleared': True}
 
@@ -454,7 +456,7 @@ async def create(
     intent: str | None = Form(None),
 ):
     try:
-        job = create_job(output_base=_jobs_root())
+        job = create_job()
     except JobBusy as exc:
         raise HTTPException(status_code=409, detail="server busy, wait for current job") from exc
 
@@ -476,7 +478,7 @@ async def create(
             job.original_filename = original_filename
             job.phase = "plan"
             job.intent = intent
-            job.source_sha256 = source_hash(input_path)
+            job.source_sha256 = sha256_file(input_path)
             job.timings["upload_s"] = time.perf_counter() - started
         publish_last(job)
         threading.Thread(target=_run_preview, args=(job, intent), daemon=True).start()
@@ -491,7 +493,7 @@ def current_job():
     job = get_current_job()
     if job is None:
         try:
-            job = restore_last(_jobs_root())
+            job = restore_last(get_jobs_dir())
         except (OSError, ValueError, KeyError, TypeError, InvalidInputError) as exc:
             return {"state": "idle", "recovery_error": str(exc)}
     if job is None:
@@ -505,9 +507,9 @@ def cancel_current():
         job = cancel_current_job()
     except JobNotCancellable as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    pointer = Path(_jobs_root()) / "last_job.json"
+    pointer = Path(get_jobs_dir()) / "last_job.json"
     if pointer.exists():
-        atomic_json(pointer, {"id": None})
+        atomic_write_json(pointer, {"id": None})
     if job is None:
         return {"state": "idle"}
     return job.snapshot()
@@ -646,7 +648,7 @@ def review(job_id: str, body: ReviewRequest):
 def _prepare_execution(job: Job, plan, run_dir):
     job.token.raise_if_cancelled()
     machine = load_wipe_plan(str(_plan_path(job)))
-    if source_hash(job.video_path) != machine.source.sha256:
+    if sha256_file(job.video_path) != machine.source.sha256:
         raise InvalidInputError("source sha256 mismatch; input changed")
     edited_segments = {t.id: t.segments for t in plan.remove_tracks if ":segment-override" in t.decision_reason}
     new_ids = {track.id for track in plan.remove_tracks} - {
@@ -811,14 +813,14 @@ def _run_trial(job: Job, plan, frame_range: tuple[int, int], trial_dir: Path) ->
         cached = _cached_trial(job, key)
         if cached:
             try:
-                _validate_trial_file(contained_path(job.output_dir, cached["path"]), plan, frame_range)
+                _validate_trial_file(safe_child_path(job.output_dir, cached["path"]), plan, frame_range)
             except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
                 with job.lock:
                     job.trial_cache.remove(cached)
                 cached = None
         warnings = list(job.warnings)
         if cached:
-            output_path = str(contained_path(job.output_dir, cached["path"]))
+            output_path = str(safe_child_path(job.output_dir, cached["path"]))
             backend = identity["backend"]
         else:
             save_wipe_plan(plan, str(trial_dir))
@@ -882,8 +884,8 @@ def _cached_trial(job: Job, key: str):
             if entry["key"] != key:
                 continue
             try:
-                path = _job_file(job, contained_path(job.output_dir, entry["path"]))
-                if path.stat().st_size != entry["size"] or source_hash(path) != entry["sha256"]:
+                path = _job_file(job, safe_child_path(job.output_dir, entry["path"]))
+                if path.stat().st_size != entry["size"] or sha256_file(path) != entry["sha256"]:
                     raise ValueError("cache content changed")
             except (OSError, ValueError, HTTPException):
                 job.trial_cache.remove(entry)
@@ -894,10 +896,7 @@ def _cached_trial(job: Job, key: str):
 
 def _owned_cache_path(job: Job, relative: str) -> Path:
     """Containment alone does not prove ownership: never follow cache links."""
-    path = Path(job.output_dir).resolve() / relative
-    if path != contained_path(job.output_dir, relative):
-        raise ValueError("cache path must not contain symlinks")
-    return path
+    return safe_child_path(job.output_dir, relative, reject_symlinks=True)
 
 
 def _cache_trial(job: Job, key: str, path: str):
@@ -905,11 +904,12 @@ def _cache_trial(job: Job, key: str, path: str):
     try:
         relative = relative_path(job.output_dir, path)
         size = Path(path).stat().st_size
-        if size > 128 * 1024 * 1024:
+        if size > TRIAL_CACHE_MAX_BYTES:
             return
-        while len(job.trial_cache) >= 3 or sum(row["size"] for row in job.trial_cache) + size > 128 * 1024 * 1024:
+        while (len(job.trial_cache) >= TRIAL_CACHE_MAX_ENTRIES
+               or sum(row["size"] for row in job.trial_cache) + size > TRIAL_CACHE_MAX_BYTES):
             victim = next((row for row in job.trial_cache
-                           if str(contained_path(job.output_dir, row["path"])) not in {job.trial_path, job.last_trial_path}
+                           if str(safe_child_path(job.output_dir, row["path"])) not in {job.trial_path, job.last_trial_path}
                            and not job.readers.get(row["path"])
                            and row["path"] not in job.playback.values()), None)
             if victim is None:
@@ -921,7 +921,7 @@ def _cache_trial(job: Job, key: str, path: str):
             owned.unlink(missing_ok=True)
             job.trial_cache.remove(victim)
         job.trial_cache.append({"key": key, "path": relative, "size": size,
-                                "sha256": source_hash(path)})
+                                "sha256": sha256_file(path)})
     except (OSError, ValueError):
         # ponytail: cache capacity and write failures only disable reuse; the verified output remains usable.
         return
@@ -1090,10 +1090,9 @@ def source_frame(job_id: str, frame_index: int = Query(ge=0)):
         if not ok:
             raise HTTPException(status_code=422, detail="cannot encode requested frame")
         if frame_index in evidence_frames:
-            if cache.is_symlink():
-                raise HTTPException(status_code=409, detail="unsafe evidence cache")
-            temporary = cache.with_suffix(f".{uuid.uuid4().hex}.tmp")
-            temporary.write_bytes(encoded.tobytes())
-            temporary.replace(cache)
+            try:
+                atomic_write_bytes(cache, encoded.tobytes(), fsync=False)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail="unsafe evidence cache") from exc
             return FileResponse(cache, media_type="image/jpeg")
         return Response(encoded.tobytes(), media_type="image/jpeg")

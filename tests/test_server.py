@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from videowipe import _infra
+from videowipe._infra import safe_child_path
 from videowipe.api import ProgressEvent, WipeResult
 from videowipe.cli import _build_parser
 from videowipe.plan import build_wipe_plan, compute_source, load_wipe_plan, save_wipe_plan
@@ -1096,7 +1098,7 @@ def test_manifest_atomic_failure_preserves_previous_bytes(client, tmp_path, monk
     job = jobs.get_job(job_id)
     manifest = Path(job.output_dir) / "job.json"
     before = manifest.read_bytes()
-    monkeypatch.setattr(jobs.os, "replace", lambda *args: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(_infra.os, "replace", lambda *args: (_ for _ in ()).throw(OSError("disk full")))
     with pytest.raises(OSError, match="disk full"):
         job.save()
     assert manifest.read_bytes() == before
@@ -1130,7 +1132,7 @@ def test_cache_key_tracks_execution_factors_and_playback_pins(client, tmp_path):
                 "lease_id": str(index), "trial_id": state["trial"]["id"],
             }).status_code == 200
     assert len(job.trial_cache) == 3  # fourth result succeeds without caching
-    assert all(jobs.contained_path(job.output_dir, row["path"]).is_file() for row in job.trial_cache)
+    assert all(safe_child_path(job.output_dir, row["path"]).is_file() for row in job.trial_cache)
 
 
 def test_retry_uses_new_run_and_last_success_remains_available(client, tmp_path, monkeypatch):
@@ -1289,8 +1291,10 @@ def test_empty_effective_removal_and_invalid_edits_do_not_execute(client, tmp_pa
     (directory / 'keep.txt').write_text('unrelated')
     temporary = directory / ('.' + 'b'*32 + '.tmp')
     temporary.write_bytes(b'orphan')
+    current_temporary = directory / f".{'a' * 64}.npz.{'b' * 32}.tmp"
+    current_temporary.write_bytes(b'orphan')
     assert test_client.delete(f'/jobs/{job_id}/prediction-cache').status_code == 200
-    assert (directory / 'keep.txt').is_file() and not list(directory.glob('*.npz')) and not temporary.exists()
+    assert sorted(path.name for path in directory.iterdir()) == ["keep.txt"]
 
 
 def test_editor_seconds_roundtrip_preserves_frame_boundaries():

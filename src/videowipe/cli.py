@@ -1,5 +1,6 @@
 """CLI entry point for videowipe."""
 import argparse
+import logging
 import sys
 
 from videowipe.engine import WipeEngine
@@ -32,7 +33,7 @@ def _build_parser():
     sub.add_argument("--model", default="sttn",
                      help="Inpainter name from the registry (default: sttn)")
     sub.add_argument("--propainter-dir", default=None,
-                     help="Path to ProPainter source (used with --model propainter)")
+                     help="Path to ProPainter source (or set VIDEOWIPE_PROPAINTER_DIR)")
 
     clean = subparsers.add_parser("clean", help="Clean subtitles and text overlays")
     clean.add_argument("video", help="Input video path")
@@ -92,7 +93,7 @@ def _build_parser():
     clean.add_argument("--model", default="sttn",
                        help="Inpainter name from the registry (default: sttn)")
     clean.add_argument("--propainter-dir", default=None,
-                       help="Path to ProPainter source (used with --model propainter)")
+                       help="Path to ProPainter source (or set VIDEOWIPE_PROPAINTER_DIR)")
 
     serve = subparsers.add_parser("serve", help="Start local web server")
     serve.add_argument("--host", default="127.0.0.1", help="Bind host")
@@ -125,6 +126,7 @@ def main():
         )
         return
 
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     engine = WipeEngine(
         task=args.command,
         weight=args.weight,

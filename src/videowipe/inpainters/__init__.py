@@ -24,7 +24,7 @@ def _make_propainter_inpainter(propainter_dir=None, **_options):
 
     ProPainter is an optional external model; this factory only assembles the
     command string. The wrapper script resolves the ProPainter source directory
-    from ``--propainter-dir`` / ``VIDEOWIPE_PROPINTER_DIR`` at run time. The
+    from ``--propainter-dir`` / ``VIDEOWIPE_PROPAINTER_DIR`` at run time. The
     instance ``name`` is overridden to ``"propainter"`` so benchmark
     output labels the model distinctly from a raw ``--external-command``.
     """

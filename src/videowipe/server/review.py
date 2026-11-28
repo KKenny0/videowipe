@@ -6,6 +6,7 @@ import re
 
 import numpy as np
 
+from videowipe._config import MAX_PROTECTION_REGIONS, MAX_SEGMENTS_PER_TRACK
 from videowipe.errors import InvalidInputError
 from videowipe.plan import Segment, Track, validate_plan
 
@@ -21,8 +22,8 @@ def seconds_to_frames(start, end, source):
 
 
 def normalize_segments(values, frame_count):
-    if not isinstance(values, (list, tuple)) or not values or len(values) > 512:
-        raise InvalidInputError("provide 1–512 non-empty frame intervals")
+    if not isinstance(values, (list, tuple)) or not 1 <= len(values) <= MAX_SEGMENTS_PER_TRACK:
+        raise InvalidInputError(f"provide 1–{MAX_SEGMENTS_PER_TRACK} non-empty frame intervals")
     rows = []
     for value in values:
         if not isinstance(value, (list, tuple)) or len(value) != 2 or any(type(n) is not int for n in value):
@@ -80,8 +81,8 @@ def compile_review(plan, selected_ids=None, bbox_overrides=None, segment_overrid
         if track.id in segments:
             track.segments = normalize_segments(segments[track.id], plan.source.frame_count)
             track.decision_reason += ':segment-override'
-    if protections is not None and (not isinstance(protections, list) or len(protections) > 64):
-        raise InvalidInputError("at most 64 protection regions")
+    if protections is not None and (not isinstance(protections, list) or len(protections) > MAX_PROTECTION_REGIONS):
+        raise InvalidInputError(f"at most {MAX_PROTECTION_REGIONS} protection regions")
     for region in protections or []:
         if not isinstance(region, dict) or set(region) != {'id', 'bbox', 'segments'}:
             raise InvalidInputError("invalid protection region")

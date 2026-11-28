@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
@@ -11,6 +12,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from videowipe._config import MAX_SPATIAL_BOXES_PER_FRAME
 from videowipe.detect import (
     CleanCandidate,
     CleanDetectionResult,
@@ -28,6 +30,8 @@ from videowipe.detect import (
 )
 from videowipe.errors import ProcessingCancelledError
 from videowipe.plan import Segment, Source, WipePlan, _spatial_mask, build_wipe_plan, compute_source, validate_plan
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -253,7 +257,7 @@ def prepare(
     ocr: str = "auto",
     recognizer_builder: Callable[[str], Any] = build_recognizer,
     agent_selector: Callable[[str, Sequence[Any], str], Any] = _agent_selection,
-    warn: Callable[[str], None] = print,
+    warn: Callable[[str], None] = logger.warning,
 ) -> CleanPlanDraft:
     """Interpret a request, detect candidates, and return its reviewable draft."""
     from videowipe.detect import detect_clean_candidates
@@ -472,7 +476,7 @@ def _recover_descenders(plan, tracks, video_path, check_cancelled):
                     continue
                 extra = (_descender_extensions(frame, boxes)
                          + [list(box) for box in _leading_extensions(frame, boxes, track.bbox[0])])
-                if len(boxes)+len(extra) <= 64:
+                if len(boxes) + len(extra) <= MAX_SPATIAL_BOXES_PER_FRAME:
                     frames[track.id][i] = boxes + [list(b) for b in extra]
     finally:
         reader.release()

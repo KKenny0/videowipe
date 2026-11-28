@@ -42,6 +42,8 @@ from typing import Literal, Protocol, runtime_checkable
 import cv2
 import numpy as np
 
+from videowipe._config import TOP_REGION_FRACTION
+from videowipe._infra import feather_mask, sha256_file
 from videowipe.errors import ProcessingCancelledError
 
 logger = logging.getLogger(__name__)
@@ -224,7 +226,7 @@ class DBNetDetector:
         self._net = cv2.dnn.readNetFromONNX(
             np.frombuffer(weight_bytes, dtype=np.uint8)
         )
-        if hashlib.sha256(Path(self._weight_path).read_bytes()).hexdigest() != self._weight_sha256:
+        if sha256_file(self._weight_path) != self._weight_sha256:
             raise RuntimeError(
                 f"Detector weight changed while it was being loaded: {self._weight_path}"
             )
@@ -458,7 +460,7 @@ def detect_subtitle_mask(
     if detector is None:
         detector = _default_detector()
 
-    print(f"Sampling {sample_count} frames for mask detection...")
+    logger.info("Sampling %d frames for mask detection...", sample_count)
     frames = _sample_frames(video_path, sample_count)
     if not frames:
         raise ValueError(f"No frames could be read from: {video_path}")
@@ -497,7 +499,7 @@ def detect_subtitle_mask(
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
 
     pct = 100.0 * mask.sum() / (h * w)
-    print(f"Auto-detected mask: {pct:.1f}% of frame area")
+    logger.info("Auto-detected mask: %.1f%% of frame area", pct)
 
     return mask[:, :, None]
 
@@ -1119,7 +1121,7 @@ def _classify_region(
 
     if cy > h * 0.50 and width_ratio > 0.15:
         return "subtitle", f"wide bottom text in {zone}", True
-    if cy < h * 0.30:
+    if cy < h * TOP_REGION_FRACTION:
         persistent = (
             presence_fraction is not None
             and presence_fraction >= _PERSISTENT_OVERLAY_FRACTION
@@ -1395,7 +1397,7 @@ def detect_clean_candidates(
                 and len(candidate.presence_frames) / n_valid
                 >= _PERSISTENT_OVERLAY_FRACTION
                 and w * 0.25 <= cx <= w * 0.75
-                and h * 0.30 <= cy <= h * 0.82
+                and h * TOP_REGION_FRACTION <= cy <= h * 0.82
                 and (x2 - x1 + 1) / w <= 0.45
                 and (y2 - y1 + 1) / h <= 0.18
             ):
@@ -1816,18 +1818,7 @@ def mask_from_candidates(
         x1, y1, x2, y2 = candidate.bbox
         mask[y1:y2 + 1, x1:x2 + 1, 0] = 1.0
 
-    if feather_radius > 0:
-        # Feather the OUTER boundary of the merged mask: blur it, then pin
-        # the original interior (mask >= 1.0) back to full opacity so the
-        # filled region's core stays 1.0 and only the edge gets a soft
-        # falloff into the surrounding frame.
-        flat = mask[:, :, 0]
-        k = max(3, feather_radius * 2 + 1)
-        blurred = cv2.GaussianBlur(flat, (k, k), feather_radius / 2.0)
-        flat = np.where(flat >= 1.0, 1.0, blurred)
-        return np.clip(flat[:, :, None], 0.0, 1.0)
-
-    return np.clip(mask, 0, 1).astype(np.uint8)
+    return feather_mask(mask, feather_radius)
 
 
 def write_clean_artifacts(

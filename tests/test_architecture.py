@@ -12,15 +12,6 @@ PACKAGE = SOURCE / "videowipe"
 ALLOWED_CYCLES = {frozenset({"videowipe.plan", "videowipe.planning"})}
 
 COMMAND_MODULES = {"videowipe.cli", "videowipe.propainter_wipe"}
-# Phase 2 empties this set as library output moves to logging and progress events.
-LIBRARY_PRINT_DEBT = {
-    "videowipe.detect",
-    "videowipe.engine",
-    "videowipe.inpainters.sttn",
-    "videowipe.models.sttn",
-    "videowipe.tasks.base",
-    "videowipe.weights",
-}
 # Phase 4 removes the server's direct imports from inpainter implementations.
 SERVER_INPAINTER_DEBT = {
     ("videowipe.server.app", "videowipe.inpainters.sttn.get_inpaint_mode"): 1,
@@ -122,9 +113,11 @@ def test_import_graph_has_no_new_cycles():
 
 def test_layer_boundaries():
     allowed = {
+        "videowipe._config": set(),
+        "videowipe._infra": set(),
         "videowipe.errors": set(),
         "videowipe.api": {"videowipe.errors"},
-        "videowipe.plan": {"videowipe.errors", "videowipe.planning"},  # Phase 3 removes planning.
+        "videowipe.plan": {"videowipe._config", "videowipe._infra", "videowipe.errors", "videowipe.planning"},
     }
     forbidden = {
         "videowipe.models": {"engine", "server", "cli", "plan", "planning", "detect", "inpainters", "tasks"},
@@ -143,18 +136,31 @@ def test_layer_boundaries():
     assert not violations, "\n".join(violations)
 
 
-def test_library_print_debt_only_shrinks():
-    printers = {
-        module
-        for module, tree in MODULES.items()
-        if any(
-            isinstance(node, ast.Call) and _reference(node.func) in {"print", "builtins.print"}
-            for node in ast.walk(tree)
-        )
+def test_print_only_in_command_modules_and_confirmation_prompt():
+    engine = MODULES["videowipe.engine"]
+    prompt_nodes = {
+        node
+        for cls in engine.body if isinstance(cls, ast.ClassDef) and cls.name == "WipeEngine"
+        for method in cls.body if isinstance(method, ast.FunctionDef) and method.name == "_confirm_candidates"
+        for statement in method.body
+        for node in ast.walk(statement)
     }
-    debt = printers - COMMAND_MODULES
-    assert debt <= LIBRARY_PRINT_DEBT, f"Library print() added in {sorted(debt - LIBRARY_PRINT_DEBT)}"
-    assert debt >= LIBRARY_PRINT_DEBT, f"Remove stale print debt: {sorted(LIBRARY_PRINT_DEBT - debt)}"
+    violations = [
+        f"{module}:{node.lineno} uses print"
+        for module, tree in MODULES.items() if module not in COMMAND_MODULES
+        for node in ast.walk(tree)
+        if node not in prompt_nodes and _is_print_reference(node)
+    ]
+    assert not violations, "\n".join(violations)
+
+
+def _is_print_reference(node):
+    if isinstance(node, ast.ImportFrom) and node.module == "builtins":
+        return any(alias.name == "print" for alias in node.names)
+    return (
+        isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)
+        and _reference(node) in {"print", "builtins.print"}
+    )
 
 
 def _reference(node):

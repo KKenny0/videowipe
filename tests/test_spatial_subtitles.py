@@ -133,7 +133,7 @@ def test_web_actual_mask_replays_local_evidence_and_rejects_stale_revision(tmp_p
     job = Job('a'*32, str(tmp_path/'x.mp4'), str(tmp_path),
               reviewed_plan_path=str(tmp_path/'wipe_plan.json'), compiled_review_revision=2,
               review_revision=2, final_plan_ready=True)
-    monkeypatch.setattr(web, '_jobs_root', lambda: str(tmp_path))
+    monkeypatch.setenv("VIDEOWIPE_JOBS_DIR", str(tmp_path))
     monkeypatch.setattr(web, 'get_job', lambda _: job)
     monkeypatch.setattr(web, '_get_engine', lambda: SimpleNamespace(
         _task_impl=SimpleNamespace(feather_radius=1)))

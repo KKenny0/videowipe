@@ -1,7 +1,6 @@
 """Single local execution slot and atomic, source-bound task manifests."""
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -13,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from videowipe._config import MAX_REVIEW_MARKS, TRIAL_CACHE_MAX_BYTES, TRIAL_CACHE_MAX_ENTRIES, get_jobs_dir
+from videowipe._infra import atomic_write_json, safe_child_path, sha256_file
 from videowipe.api import CancellationToken
 from videowipe.plan import load_wipe_plan
 
@@ -121,7 +122,7 @@ class Job:
                 value = getattr(self, key)
                 data[key] = relative_path(self.output_dir, value) if value else None
             data.update(schema_version=1, updated_at=time.time())
-            atomic_json(Path(self.output_dir) / "job.json", data)
+            atomic_write_json(Path(self.output_dir) / "job.json", data)
 
     def commit(self, **changes) -> None:
         """Publish state only if its durable manifest replacement succeeds."""
@@ -137,43 +138,13 @@ class Job:
                 raise
 
 
-def source_hash(path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def relative_path(root, value) -> str:
     return Path(value).resolve().relative_to(Path(root).resolve()).as_posix()
 
 
-def contained_path(root, value) -> Path:
-    if not isinstance(value, str) or not value or Path(value).is_absolute() or ".." in Path(value).parts:
-        raise ValueError("invalid manifest path")
-    path = (Path(root) / value).resolve()
-    path.relative_to(Path(root).resolve())
-    return path
-
-
-def atomic_json(path: Path, data) -> None:
-    if path.is_symlink():
-        raise ValueError("unsafe manifest path")
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        with temporary.open("x", encoding="utf-8") as stream:
-            json.dump(data, stream, ensure_ascii=False, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def publish_last(job: Job) -> None:
     job.save()
-    atomic_json(Path(job.output_dir).parent / "last_job.json", {"id": job.id})
+    atomic_write_json(Path(job.output_dir).parent / "last_job.json", {"id": job.id})
 
 
 def restore_last(output_base: str) -> Job | None:
@@ -183,7 +154,7 @@ def restore_last(output_base: str) -> Job | None:
     if not (root / "last_job.json").exists():
         return None
     with _current_lock:
-        pointer = json.loads(contained_path(root, "last_job.json").read_text(encoding="utf-8"))
+        pointer = json.loads(safe_child_path(root, "last_job.json").read_text(encoding="utf-8"))
         job_id = pointer["id"]
         if job_id is None:
             return None
@@ -191,8 +162,8 @@ def restore_last(output_base: str) -> Job | None:
             raise ValueError("invalid last job id")
         if job_id in JOBS:
             return JOBS[job_id]
-        directory = contained_path(root, job_id)
-        data = json.loads(contained_path(directory, "job.json").read_text(encoding="utf-8"))
+        directory = safe_child_path(root, job_id)
+        data = json.loads(safe_child_path(directory, "job.json").read_text(encoding="utf-8"))
         if data.get("schema_version") != 1 or data.get("id") != job_id:
             raise ValueError("unsupported or mismatched job manifest")
         if data.get("state") not in {"pending", "preview_ready", "running", "trial_running", "done", "error", "cancelled", "cancelling", "interrupted"}:
@@ -223,16 +194,16 @@ def restore_last(output_base: str) -> Job | None:
                     raise ValueError("invalid review box")
         for key in ("video_path", "plan_dir", "draft_dir", "refinement_path", "result_path", "trial_path", "last_trial_path", "reviewed_plan_path"):
             if data.get(key) is not None:
-                data[key] = str(contained_path(directory, data[key]))
-        if source_hash(data["video_path"]) != data["source_sha256"]:
+                data[key] = str(safe_child_path(directory, data[key]))
+        if sha256_file(data["video_path"]) != data["source_sha256"]:
             raise ValueError("source sha256 mismatch; task input changed")
         review_dir = data.get("plan_dir") or (
-            str(contained_path(data["draft_dir"], "coarse")) if data.get("draft_dir") else None
+            str(safe_child_path(data["draft_dir"], "coarse")) if data.get("draft_dir") else None
         )
         if data["final_plan_ready"] and not data.get("plan_dir"):
             raise ValueError("complete plan missing")
         if review_dir:
-            plan = load_wipe_plan(str(contained_path(review_dir, "wipe_plan.json")))
+            plan = load_wipe_plan(str(safe_child_path(review_dir, "wipe_plan.json")))
             if plan.source.sha256 != data["source_sha256"]:
                 raise ValueError("plan source mismatch")
             if overrides:
@@ -259,7 +230,7 @@ def restore_last(output_base: str) -> Job | None:
             if data.get(key) is not None and (type(data[key]) is not int or data[key] < 0):
                 raise ValueError("invalid compiled revision")
         marks = data.get("review_marks", [])
-        if (marks and not data.get("plan_dir")) or not isinstance(marks, list) or len(marks) > 512 or any(
+        if (marks and not data.get("plan_dir")) or not isinstance(marks, list) or len(marks) > MAX_REVIEW_MARKS or any(
             not isinstance(m, dict) or type(m.get("frame_index")) is not int
             or not 0 <= m["frame_index"] < plan.source.frame_count
             or m.get("status") not in {"seen", "issue"} for m in marks
@@ -270,7 +241,7 @@ def restore_last(output_base: str) -> Job | None:
             if compiled.source.sha256 != data["source_sha256"]:
                 raise ValueError("compiled plan source mismatch")
         cache = data.get("trial_cache")
-        if not isinstance(cache, list) or len(cache) > 3:
+        if not isinstance(cache, list) or len(cache) > TRIAL_CACHE_MAX_ENTRIES:
             raise ValueError("invalid trial cache")
         for entry in cache:
             if not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] < 0:
@@ -281,8 +252,8 @@ def restore_last(output_base: str) -> Job | None:
                 raise ValueError("invalid cache path")
             if any(not isinstance(entry.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", entry[key]) for key in ("key", "sha256")):
                 raise ValueError("invalid cache identity")
-            contained_path(directory, entry["path"])
-        if sum(entry["size"] for entry in cache) > 128 * 1024 * 1024:
+            safe_child_path(directory, entry["path"])
+        if sum(entry["size"] for entry in cache) > TRIAL_CACHE_MAX_BYTES:
             raise ValueError("cache exceeds capacity")
         data.pop("schema_version")
         data.pop("updated_at")
@@ -334,14 +305,14 @@ class JobNotCancellable(Exception):
     """Raised when the current job cannot be safely cancelled."""
 
 
-def create_job(video_path: str = "", output_base: str = "jobs") -> Job:
+def create_job(video_path: str = "", output_base: str | None = None) -> Job:
     """Reserve the single local job slot and return the new job."""
     global _current_job
     with _current_lock:
         if _current_job is not None:
             raise JobBusy()
         job_id = uuid.uuid4().hex
-        output_dir = os.path.join(output_base, job_id)
+        output_dir = os.path.join(get_jobs_dir() if output_base is None else output_base, job_id)
         os.makedirs(output_dir, exist_ok=True)
         job = Job(id=job_id, video_path=video_path, output_dir=output_dir)
         _current_job = job

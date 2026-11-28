@@ -1,5 +1,6 @@
 ''' Spatial-Temporal Transformer Networks
 '''
+import logging
 import math
 
 import torch
@@ -7,6 +8,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from videowipe.models.spectral_norm import spectral_norm as _spectral_norm
+
+logger = logging.getLogger(__name__)
 
 
 class BaseNetwork(nn.Module):
@@ -19,8 +22,8 @@ class BaseNetwork(nn.Module):
         num_params = 0
         for param in self.parameters():
             num_params += param.numel()
-        print(f'Network [{type(self).__name__}] was created. Total number of parameters: {num_params / 1000000:.1f} million. '
-              'To see the architecture, do print(network).')
+        logger.info("Network [%s] was created with %.1f million parameters",
+                    type(self).__name__, num_params / 1_000_000)
 
     def init_weights(self, init_type='normal', gain=0.02):
         '''

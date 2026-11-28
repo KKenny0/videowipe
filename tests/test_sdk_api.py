@@ -326,6 +326,7 @@ def test_backend_import_failure_maps_to_backend_unavailable(monkeypatch):
     monkeypatch.setattr(
         engine_module, "ensure_onnx_weights", lambda *args: "fake-model"
     )
+    monkeypatch.setattr(engine_module, "ensure_weight", lambda *args: "fake-model.pth")
     monkeypatch.setattr(
         engine_module.get_registry(),
         "create",

@@ -192,7 +192,7 @@ def test_prediction_reuse_matches_uncached_protected_pixels(tmp_path, monkeypatc
     plan.tracks[0].mask = mask
     for path in cache.glob('*.npz'):
         path.unlink()
-    monkeypatch.setattr(prediction_cache, 'TASK_LIMIT', 1)
+    monkeypatch.setattr(prediction_cache, 'PREDICTION_CACHE_TASK_BYTES', 1)
     bounded, count = run(True)
     assert count == 3 and np.array_equal(bounded, fresh) and not list(cache.glob('*.npz'))
 
@@ -227,13 +227,13 @@ def test_prediction_identity_and_shared_capacity(tmp_path, monkeypatch):
     with pytest.warns(RuntimeWarning, match='Corrupt'):
         assert first.read(key, 2) is None
     first.write(key, [pixels, None])
-    monkeypatch.setattr(module, 'TOTAL_LIMIT', sum(p.stat().st_size for p in first.directory.glob('*.npz')) + 1)
+    monkeypatch.setattr(module, 'PREDICTION_CACHE_TOTAL_BYTES', sum(p.stat().st_size for p in first.directory.glob('*.npz')) + 1)
     second = module.PredictionCache(tmp_path / 'two' / 'predictions', identity)
     second.write(key, [pixels, None])
     assert not list(second.directory.glob('*.npz'))
     assert first.read(key, 2) is not None
-    monkeypatch.setattr(module, 'TOTAL_LIMIT', 2*1024**3)
-    monkeypatch.setattr(module, 'TASK_LIMIT', pixels.nbytes+8192)
+    monkeypatch.setattr(module, 'PREDICTION_CACHE_TOTAL_BYTES', 2*1024**3)
+    monkeypatch.setattr(module, 'PREDICTION_CACHE_TASK_BYTES', pixels.nbytes+8192)
     (second.directory / ('.'+'a'*32+'.tmp')).write_bytes(b'x'*pixels.nbytes)
     second.write(key, [pixels])
     assert not list(second.directory.glob('*.npz'))

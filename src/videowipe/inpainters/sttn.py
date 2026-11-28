@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import logging
 import os
 import subprocess
 import tempfile
@@ -18,9 +19,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from videowipe._config import STTN_BAND_RATIO, STTN_INPUT_SIZE
+from videowipe._infra import sha256_file
 from videowipe.backends import load_backend
 from videowipe.inpainters.base import InpaintJob, InpaintOutcome
 
+logger = logging.getLogger(__name__)
 _VIDEO_CAPTURE_TYPE = cv2.VideoCapture
 
 
@@ -150,10 +154,7 @@ class STTNInpainter:
 
     def load(self, weight_path: str, device: str = "auto") -> None:
         self.backend = load_backend(weight_path, device=device)
-        print(
-            f"Loaded weight: {weight_path} "
-            f"(backend: {type(self.backend).__name__})"
-        )
+        logger.info("Loaded weight: %s (backend: %s)", weight_path, type(self.backend).__name__)
 
     def inpaint(self, job: InpaintJob) -> InpaintOutcome:
         if self.backend is None:
@@ -165,7 +166,7 @@ class STTNInpainter:
                 "STTNInpainter requires job.reader (a cv2.VideoCapture)"
             )
 
-        w, h = 640, 120
+        w, h = STTN_INPUT_SIZE
         video_length = job.frame_count
         ori_w, ori_h = job.width, job.height
         fps = job.fps
@@ -189,7 +190,7 @@ class STTNInpainter:
         out_w = ori_w
         out_h = ori_h * 2 if job.dual else ori_h
 
-        split_h = int(ori_w * 3 / 16)
+        split_h = int(ori_w * STTN_BAND_RATIO)
         mode = get_inpaint_mode(ori_h, split_h, job.mask)
         if not mode:
             raise ValueError(
@@ -201,13 +202,12 @@ class STTNInpainter:
         cache = None
         if job.prediction_cache_dir is not None:
             from videowipe.inpainters.prediction_cache import PredictionCache
-            from videowipe.plan import _sha256_file
             runtime = self.backend.benchmark_metadata()
             implementation = hashlib.sha256()
             package = Path(__file__).resolve().parents[1]
-            for name in ('inpainters/sttn.py', 'backends.py', 'models/sttn.py', 'models/spectral_norm.py'):
+            for name in ('inpainters/sttn.py', '_config.py', 'backends.py', 'models/sttn.py', 'models/spectral_norm.py'):
                 implementation.update((package / name).read_bytes())
-            identity = dict(runtime, source_sha256=_sha256_file(job.video_path),
+            identity = dict(runtime, source_sha256=sha256_file(job.video_path),
                             source_size=[ori_w, ori_h], input_size=[w, h],
                             backend=type(self.backend).__name__,
                             precision='float16-autocast' if str(runtime['device']).startswith('cuda') else 'float32',
@@ -275,7 +275,7 @@ class STTNInpainter:
                     for i in range(first_segment, last_segment):
                         start_f = i * gap
                         end_f = min((i + 1) * gap, video_length)
-                        print(f"Processing frames {start_f + 1}-{end_f}/{video_length}")
+                        logger.info("Processing frames %d-%d/%d", start_f + 1, end_f, video_length)
 
                         # Cache only emitted masks. Keep all context frames whenever
                         # any emitted pixel in a band needs a prediction.
@@ -426,7 +426,7 @@ class STTNInpainter:
                 )
         if job.phase_progress is not None:
             job.phase_progress("encode", 1, 1, None)
-        print(f"Saved to {video_out_path}")
+        logger.info("Saved to %s", video_out_path)
         return InpaintOutcome(
             output_path=video_out_path,
             backend=type(self.backend).__name__,

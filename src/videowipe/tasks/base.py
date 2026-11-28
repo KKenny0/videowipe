@@ -1,10 +1,13 @@
 """Base class for inpainting tasks."""
+import logging
 import os
 import time
 
 import cv2
 
 from videowipe.backends import load_backend
+
+logger = logging.getLogger(__name__)
 
 
 def read_frame_info(video_path: str):
@@ -65,7 +68,7 @@ class BaseTask:
     def load_model(self, weight_path: str, device: str = "auto"):
         """Load model from a weight file (.pth or .onnx)."""
         self.backend = load_backend(weight_path, device=device)
-        print(f"Loaded weight: {weight_path} (backend: {type(self.backend).__name__})")
+        logger.info("Loaded weight: %s (backend: %s)", weight_path, type(self.backend).__name__)
 
     def process_video(self, reader, frame_info, mask, output_dir: str,
                       video_path: str = "", progress=None,
@@ -85,11 +88,11 @@ class BaseTask:
         reader = None
         try:
             reader, frame_info = read_frame_info(video_path)
-            print(f"Video: {video_path} ({frame_info['len']} frames, {frame_info['fps']:.1f} fps)")
+            logger.info("Video: %s (%d frames, %.1f fps)", video_path, frame_info["len"], frame_info["fps"])
 
             mask = read_mask(mask_path)
             validate_mask_shape(mask, frame_info)
-            print(f"Mask: {mask_path}")
+            logger.info("Mask: %s", mask_path)
 
             os.makedirs(output_dir, exist_ok=True)
 
@@ -99,7 +102,7 @@ class BaseTask:
             if reader is not None:
                 reader.release()
             self.cleanup()
-        print(f"Done in {time.time() - start:.1f}s -> {out_path}")
+        logger.info("Done in %.1fs -> %s", time.time() - start, out_path)
         return out_path
 
     def cleanup(self):

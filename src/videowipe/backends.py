@@ -1,11 +1,12 @@
 """Inference backends: PyTorch or ONNX Runtime."""
 from __future__ import annotations
 
-import hashlib
 import os
 
 import cv2
 import numpy as np
+
+from videowipe._infra import sha256_file
 
 
 def _detect_backend(weight_path: str) -> str:
@@ -88,18 +89,11 @@ class TorchBackend(InpaintBackend):
         self.model.load_state_dict(data["netG"])
         self.model.eval()
         self._torch = torch
-        self._weight_sha256 = self.benchmark_metadata()["weight_sha256"]
+        self._weight_sha256 = sha256_file(weight_path)
 
     def benchmark_metadata(self) -> dict:
-        if hasattr(self, "_weight_sha256"):
-            return {"device": str(self.device), "torch": self._torch.__version__,
-                    "threads": self._torch.get_num_threads(), "weight_sha256": self._weight_sha256}
-        digest = hashlib.sha256()
-        with open(self.weight_path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(chunk)
         return {"device": str(self.device), "torch": self._torch.__version__,
-                "threads": self._torch.get_num_threads(), "weight_sha256": digest.hexdigest()}
+                "threads": self._torch.get_num_threads(), "weight_sha256": self._weight_sha256}
 
     def encode(self, tensor: np.ndarray) -> np.ndarray:
         torch = self._torch
@@ -188,13 +182,7 @@ class ONNXBackend(InpaintBackend):
         self._enc_name = self.encoder_session.get_inputs()[0].name
         self._trans_name = self.transformer_session.get_inputs()[0].name
         self._dec_name = self.decoder_session.get_inputs()[0].name
-        self._weight_sha256 = {}
-        for path in required:
-            digest = hashlib.sha256()
-            with open(path, "rb") as handle:
-                for chunk in iter(lambda: handle.read(1 << 20), b""):
-                    digest.update(chunk)
-            self._weight_sha256[os.path.basename(path)] = digest.hexdigest()
+        self._weight_sha256 = {os.path.basename(path): sha256_file(path) for path in required}
         self._runtime_version = ort.__version__
 
     def benchmark_metadata(self) -> dict:

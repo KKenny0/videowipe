@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import logging
 import os
 import platform
 import threading
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
+from videowipe._config import DEFAULT_FEATHER_RADIUS, STTN_INPUT_SIZE
 from videowipe.api import (
     CancellationToken,
     ProgressCallback,
@@ -62,6 +64,8 @@ from videowipe.weights import ensure_onnx_weights, ensure_weight
 if TYPE_CHECKING:
     from videowipe.detect import TextDetector
 
+logger = logging.getLogger(__name__)
+
 _TASK_CLASSES = {
     "detext": DetextTask,
     "clean": DetextTask,
@@ -75,13 +79,6 @@ _DEFAULT_WEIGHTS_ONNX = {
     "detext": "sttn",
     "clean": "sttn",
 }
-
-# Gaussian alpha radius applied while WipePlan projects execution masks. A
-# small default removes the hard seam from STTN's blend without
-# softening so much that the filled region bleeds into surrounding detail.
-# This is a "finished feel" default, not a user-facing knob.
-_DEFAULT_FEATHER_RADIUS = 4
-
 
 @cache
 def _module_available(name: str) -> bool:
@@ -128,9 +125,8 @@ class WipeEngine:
             Use "propainter" for the ProPainter external model (requires a
             ProPainter source checkout; see ``propainter_dir``).
         propainter_dir: Path to a ProPainter source checkout, used only when
-            ``model == "propainter"``. Falls back to the wrapper script's
-            ``VIDEOWIPE_PROPINTER_DIR`` environment variable.
-            resolution (``VIDEOWIPE_PROPINTER_DIR`` / default) when None.
+            ``model == "propainter"``. Falls back to ``VIDEOWIPE_PROPAINTER_DIR``
+            or the legacy ``VIDEOWIPE_PROPINTER_DIR`` environment variable.
         detect_mode: Detection preset: "fast", "balanced", or "sensitive".
             Controls sample count, consistency threshold, and subtitle fallback.
             Only used for the "clean" task. Default is "balanced".
@@ -172,7 +168,7 @@ class WipeEngine:
         # blend no longer produces a hard rectangle. This is a "finished feel"
         # default, not a user-facing knob. Set to 0 only for the eval path,
         # which compares against binary ground-truth masks.
-        self._task_impl.feather_radius = _DEFAULT_FEATHER_RADIUS
+        self._task_impl.feather_radius = DEFAULT_FEATHER_RADIUS
         self._model_loaded = False
         self._active_cancellation: CancellationToken | None = None
         self._active_progress: ProgressCallback | None = None
@@ -510,7 +506,7 @@ class WipeEngine:
                     self._emit_progress(ProgressEvent("persist", 1, 1))
                 if preview:
                     self._check_cancelled()
-                    print(f"Preview saved to {output}")
+                    logger.info("Preview saved to %s", output)
                     return output
             else:
                 from videowipe.detect import detect_subtitle_mask
@@ -526,7 +522,7 @@ class WipeEngine:
 
         if preview:
             self._check_cancelled()
-            print(f"Preview saved to {output}")
+            logger.info("Preview saved to %s", output)
             return output
 
         # A fresh plan must be executable before any backend loads: it needs at
@@ -836,7 +832,7 @@ class WipeEngine:
             metadata = backend.benchmark_metadata()
             root = Path(__file__).parent
             implementation = hashlib.sha256()
-            for name in ("engine.py", "plan.py", "backends.py", "tasks/detext.py",
+            for name in ("engine.py", "plan.py", "_config.py", "_infra.py", "backends.py", "tasks/detext.py",
                          "inpainters/sttn.py", "models/sttn.py"):
                 implementation.update((root / name).read_bytes())
             return dict(metadata, backend=type(backend).__name__,
@@ -845,7 +841,7 @@ class WipeEngine:
                         ref_length=self._task_impl.inpainter.ref_length,
                         neighbor_stride=self._task_impl.inpainter.neighbor_stride,
                         feather=self._task_impl.feather_radius,
-                        input_size=[640, 120],
+                        input_size=list(STTN_INPUT_SIZE),
                         encoding=["libx264", "18", "medium", "yuv420p", "aac", "+faststart", "dual"],
                         implementation_sha256=implementation.hexdigest())
         finally:

@@ -1,15 +1,16 @@
 """Auto-download model weights from GitHub Releases."""
 from __future__ import annotations
 
+import logging
 import os
 import urllib.request
 
 from tqdm import tqdm
 
-_WEIGHTS_DIR = os.environ.get(
-    "VIDEOWIPE_WEIGHTS_DIR",
-    os.path.expanduser("~/.videowipe/weights"),
-)
+from videowipe import _config
+from videowipe._infra import atomic_binary_writer
+
+logger = logging.getLogger(__name__)
 
 _RELEASE_BASE = (
     "https://github.com/KKenny0/videowipe/releases/download"
@@ -23,8 +24,9 @@ _MANUAL_DOWNLOAD_MSG = (
 
 
 def get_weights_dir() -> str:
-    os.makedirs(_WEIGHTS_DIR, exist_ok=True)
-    return _WEIGHTS_DIR
+    weights_dir = _config.get_weights_dir()
+    os.makedirs(weights_dir, exist_ok=True)
+    return weights_dir
 
 
 def ensure_weight(filename: str, version: str = "v0.1.0") -> str:
@@ -38,13 +40,11 @@ def ensure_weight(filename: str, version: str = "v0.1.0") -> str:
         return local_path
 
     url = f"{_RELEASE_BASE}/{version}/{filename}"
-    print(f"Downloading {filename} from {url}")
+    logger.info("Downloading %s from %s", filename, url)
 
     try:
         _download_with_progress(url, local_path)
     except Exception as e:
-        if os.path.exists(local_path):
-            os.remove(local_path)
         raise RuntimeError(
             f"Failed to download {filename}: {e}\n{_MANUAL_DOWNLOAD_MSG}"
         ) from e
@@ -64,10 +64,6 @@ def ensure_onnx_weights(base_name: str = "sttn", version: str = "v0.1.0") -> str
     weights_dir = get_weights_dir()
     base_path = os.path.join(weights_dir, base_name)
 
-    # Check if already downloaded (just check the encoder .onnx)
-    if os.path.isfile(f"{base_path}_encoder.onnx"):
-        return base_path
-
     suffixes = [
         "_encoder.onnx", "_encoder.onnx.data",
         "_transformer.onnx", "_transformer.onnx.data",
@@ -80,15 +76,10 @@ def ensure_onnx_weights(base_name: str = "sttn", version: str = "v0.1.0") -> str
             continue
 
         url = f"{_RELEASE_BASE}/{version}/{filename}"
-        print(f"Downloading {filename} ...")
+        logger.info("Downloading %s from %s", filename, url)
         try:
             _download_with_progress(url, local_path)
         except Exception as e:
-            # Clean up partial downloads
-            for s in suffixes:
-                p = os.path.join(weights_dir, f"{base_name}{s}")
-                if os.path.exists(p):
-                    os.remove(p)
             raise RuntimeError(
                 f"Failed to download {filename}: {e}\n{_MANUAL_DOWNLOAD_MSG}"
             ) from e
@@ -97,17 +88,13 @@ def ensure_onnx_weights(base_name: str = "sttn", version: str = "v0.1.0") -> str
 
 
 def _download_with_progress(url: str, dest: str) -> None:
-    tmp_path = dest + ".tmp"
-
     class _Progress(tqdm):
         def update_to(self, b: int = 1, bsize: int = 1, tsize: int | None = None):
             if tsize is not None:
                 self.total = tsize
             self.update(b * bsize - self.n)
 
-    with _Progress(unit="B", unit_scale=True, desc=os.path.basename(dest)) as pbar:
-        urllib.request.urlretrieve(
-            url, tmp_path, reporthook=pbar.update_to
-        )
-
-    os.replace(tmp_path, dest)
+    with atomic_binary_writer(dest) as stream, _Progress(
+        unit="B", unit_scale=True, desc=os.path.basename(dest), disable=not logger.isEnabledFor(logging.INFO)
+    ) as pbar:
+        urllib.request.urlretrieve(url, stream.name, reporthook=pbar.update_to)
