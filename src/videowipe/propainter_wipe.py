@@ -2,7 +2,7 @@
 
 VideoWipe does not distribute ProPainter code or weights. Install the optional
 ``videowipe[propainter]`` dependencies, then pass ``--propainter-dir`` or set
-``VIDEOWIPE_PROPINTER_DIR`` to a separately licensed checkout.
+``VIDEOWIPE_PROPAINTER_DIR`` to a separately licensed checkout.
 """
 from __future__ import annotations
 
@@ -13,17 +13,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
+
+from videowipe._config import get_propainter_dir
 
 
 def _resolve_propainter_dir(arg=None):
-    if arg:
-        return os.fspath(arg)
-    env = os.environ.get("VIDEOWIPE_PROPINTER_DIR")
-    if env:
-        return env
+    directory = get_propainter_dir(arg)
+    if directory:
+        return directory
     raise ValueError(
         "ProPainter checkout is not configured; pass --propainter-dir or set "
-        "VIDEOWIPE_PROPINTER_DIR"
+        "VIDEOWIPE_PROPAINTER_DIR"
     )
 
 
@@ -74,7 +75,7 @@ def _build_parser():
     parser.add_argument(
         "--propainter-dir",
         default=None,
-        help="Path to a ProPainter checkout (or set VIDEOWIPE_PROPINTER_DIR)",
+        help="Path to a ProPainter checkout (or set VIDEOWIPE_PROPAINTER_DIR)",
     )
     parser.add_argument(
         "--log-file",
@@ -95,7 +96,7 @@ def main(argv=None):
     if not os.path.isfile(inference_script):
         print(
             f"ERROR: ProPainter not found at {propainter_dir}. "
-            "Pass --propainter-dir or set VIDEOWIPE_PROPINTER_DIR.",
+            "Pass --propainter-dir or set VIDEOWIPE_PROPAINTER_DIR.",
             file=sys.stderr,
         )
         return 1
@@ -128,16 +129,14 @@ def main(argv=None):
             "--fp16",
             "--save_fps", str(int(fps)),
         ]
-        log_handle = None
-        output_sink = subprocess.DEVNULL
-        if args.log_file:
-            try:
-                log_handle = open(args.log_file, "w", encoding="utf-8")
-            except OSError:
-                print("ERROR: unable to open the requested log file", file=sys.stderr)
-                return 1
-            output_sink = log_handle
-        try:
+        with ExitStack() as files:
+            output_sink = subprocess.DEVNULL
+            if args.log_file:
+                try:
+                    output_sink = files.enter_context(open(args.log_file, "w", encoding="utf-8"))
+                except OSError:
+                    print("ERROR: unable to open the requested log file", file=sys.stderr)
+                    return 1
             result = subprocess.run(
                 command,
                 cwd=propainter_dir,
@@ -145,9 +144,6 @@ def main(argv=None):
                 stderr=output_sink,
                 check=False,
             )
-        finally:
-            if log_handle is not None:
-                log_handle.close()
         if result.returncode != 0:
             print(
                 f"ERROR: ProPainter exited with code {result.returncode}",

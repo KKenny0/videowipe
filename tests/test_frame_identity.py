@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from videowipe import WipeEngine, WipeRequest
+from videowipe._media import skip_frames
 from videowipe.detect import TextBox, _iter_sample_frames_with_indices
 from videowipe.plan import execution_masks
 
@@ -82,8 +83,8 @@ def test_boundary_probes_extend_only_across_current_positive_frames(tmp_path, in
 
 
 def test_outline_recovery_starts_at_the_claimed_frame(tmp_path, inaccurate_seek):
-    from videowipe.plan import Segment, _spatial_mask
-    from videowipe.planning import _recover_descenders
+    from videowipe.detection.temporal import recover_descenders
+    from videowipe.plan import Segment, SpatialSegment, _spatial_mask
     video = tmp_path / 'outline.avi'
     writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'FFV1'), 8, (160, 100))
     assert writer.isOpened()
@@ -96,9 +97,10 @@ def test_outline_recovery_starts_at_the_claimed_frame(tmp_path, inaccurate_seek)
     writer.release()
     plan = frame_plan([Segment(5, 6)])
     track = plan.tracks[0]
-    track.spatial_segments = [dict(start=5, end=6, boxes=[[50, 80, 75, 92]])]
+    boxes_by_track = {track.id: {5: [(50, 80, 75, 92)]}}
+    recover_descenders(str(video), boxes_by_track, {track.id: track.bbox[0]})
+    track.spatial_segments = [SpatialSegment(5, 6, boxes_by_track[track.id][5])]
     track.mask = _spatial_mask(track, (100, 160))
-    _recover_descenders(plan, [track], str(video), None)
     _, alpha = execution_masks(plan)
     assert alpha(5)[94, 62] == 1
     assert not alpha(4).any() and not alpha(6).any()
@@ -136,7 +138,7 @@ def test_trial_preserves_full_run_frame_identity_with_inaccurate_seek(tmp_path, 
     pixels.clear()
     run((5, 9))
     assert len(pixels) == 4
-    assert all(np.array_equal(a, b) for a, b in zip(pixels, full[5:9]))
+    assert all(np.array_equal(a, b) for a, b in zip(pixels, full[5:9], strict=True))
     assert [int(f[0, 0, 0]) for f in pixels] == [5, 6, 7, 8]
 
 
@@ -164,16 +166,17 @@ def test_sdk_cancellation_stops_between_sparse_sample_frames(tmp_path, monkeypat
             self.reader.release()
     monkeypatch.setattr(cv2, 'VideoCapture', Reader)
     detector = SimpleNamespace(detect=lambda frame: [])
-    with WipeEngine(task='clean', detector=detector, ocr='off', detect_mode='fast') as engine:
-        with pytest.raises(ProcessingCancelledError):
-            engine.plan(WipeRequest(video, tmp_path / 'plan'), cancellation=token)
+    with (
+        WipeEngine(task='clean', detector=detector, ocr='off', detect_mode='fast') as engine,
+        pytest.raises(ProcessingCancelledError),
+    ):
+        engine.plan(WipeRequest(video, tmp_path / 'plan'), cancellation=token)
     assert len(reads) == 3
     assert readers and all(reader.released for reader in readers)
 
 
 def test_skip_stops_on_decode_failure_or_cancellation():
     from videowipe.errors import ProcessingCancelledError
-    from videowipe.video import skip_frames
     calls = []
     reader = SimpleNamespace(read=lambda: calls.append(1) or (len(calls) <= 2, None))
     with pytest.raises(ValueError, match='decoded 2'):

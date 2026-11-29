@@ -14,8 +14,9 @@ in-memory frame stream.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Protocol
+from typing import Protocol
 
 import numpy as np
 
@@ -64,14 +65,14 @@ class InpaintJob:
     gap: int = 25
     output_suffix: str = "detext"
     reader: object = None
-    progress: Optional[Callable[[int, int], None]] = None
+    progress: Callable[[int, int], None] | None = None
     metrics: dict = field(default_factory=dict)
-    mask_path: Optional[str] = None
+    mask_path: str | None = None
     feather_radius: int = 0
-    frame_mask: Optional[Callable[[int], np.ndarray]] = None
-    trial_range: Optional[tuple[int, int]] = None
-    prediction_cache_dir: Optional[str] = None
-    phase_progress: Optional[Callable[[str, int, int, Optional[str]], None]] = None
+    frame_mask: Callable[[int], np.ndarray] | None = None
+    trial_range: tuple[int, int] | None = None
+    prediction_cache_dir: str | None = None
+    phase_progress: Callable[[str, int, int, str | None], None] | None = None
 
 
 @dataclass
@@ -92,7 +93,7 @@ class Inpainter(Protocol):
 
     name: str
 
-    def load(self, weight_path: Optional[str], device: str = "auto") -> None:
+    def load(self, weight_path: str | None, device: str = "auto") -> None:
         """Load once; custom adapters receive None when no weight was set."""
         ...
 

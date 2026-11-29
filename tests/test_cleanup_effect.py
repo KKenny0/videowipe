@@ -84,6 +84,7 @@ def test_annotations_require_manifest_content_identity(tmp_path, monkeypatch):
 def test_failed_upload_retains_case_identity_in_report(tmp_path, monkeypatch, case):
     import json
     import sys
+
     from fastapi.testclient import TestClient
 
     # Exercise Windows' default decoding even on UTF-8 development machines.

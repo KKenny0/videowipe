@@ -8,6 +8,7 @@ from videowipe import propainter_wipe
 
 def test_propainter_requires_explicit_checkout(monkeypatch, tmp_path, capsys):
     monkeypatch.delenv("VIDEOWIPE_PROPINTER_DIR", raising=False)
+    monkeypatch.delenv("VIDEOWIPE_PROPAINTER_DIR", raising=False)
 
     result = propainter_wipe.main([
         str(tmp_path / "video.mp4"),

@@ -5,8 +5,6 @@ Importing this module fails gracefully when the dependency is not installed.
 """
 from __future__ import annotations
 
-from typing import Optional
-
 import numpy as np
 
 _engine = None
@@ -28,7 +26,7 @@ def _get_engine():
     return _engine
 
 
-def recognize_text(image_crop: np.ndarray) -> Optional[str]:
+def recognize_text(image_crop: np.ndarray) -> str | None:
     """Recognize text in a single image crop.
 
     Args:
@@ -46,7 +44,7 @@ def recognize_text(image_crop: np.ndarray) -> Optional[str]:
     return " ".join(texts) if texts else None
 
 
-def batch_recognize(crops: list[np.ndarray]) -> list[Optional[str]]:
+def batch_recognize(crops: list[np.ndarray]) -> list[str | None]:
     """Recognize text in multiple image crops.
 
     Args:

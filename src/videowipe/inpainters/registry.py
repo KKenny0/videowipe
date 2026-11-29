@@ -1,7 +1,7 @@
 """Name-based registry for Inpainter implementations."""
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 from videowipe.inpainters.base import Inpainter
 

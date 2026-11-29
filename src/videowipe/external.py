@@ -13,9 +13,9 @@ missing output video.
 from __future__ import annotations
 
 import os
-import shlex
 import subprocess
 
+from videowipe._infra import split_command
 from videowipe.inpainters.base import InpaintJob, InpaintOutcome
 
 _VIDEO_EXTENSIONS = (".mp4", ".avi", ".mkv", ".mov", ".webm")
@@ -23,15 +23,6 @@ _VIDEO_EXTENSIONS = (".mp4", ".avi", ".mkv", ".mov", ".webm")
 
 class ExternalModelError(Exception):
     """Raised when the external model command fails."""
-
-
-def _split_command(command: str) -> list[str]:
-    if os.name != "nt":
-        return shlex.split(command)
-    return [
-        part[1:-1] if len(part) >= 2 and part[0] == part[-1] == '"' else part
-        for part in shlex.split(command, posix=False)
-    ]
 
 
 def run_external(command: str, video_path: str, mask_path: str,
@@ -46,7 +37,7 @@ def run_external(command: str, video_path: str, mask_path: str,
     Raises :class:`ExternalModelError` on a missing executable, a non-zero
     exit, or a missing output video.
     """
-    cmd = _split_command(command) + [video_path, mask_path, output_dir]
+    cmd = [*split_command(command), video_path, mask_path, output_dir]
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True, check=False,

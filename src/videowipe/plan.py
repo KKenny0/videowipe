@@ -9,19 +9,19 @@ Legacy v1/v2 plans preserve their original behavior.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-from collections.abc import Callable, Mapping, Sequence
 from bisect import bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from copy import deepcopy
 from functools import lru_cache
 from typing import Any
 
 import cv2
 import numpy as np
 
+from videowipe._config import MAX_SPATIAL_BOXES_PER_FRAME, TOP_REGION_FRACTION
+from videowipe._infra import feather_mask, safe_child_path, sha256_file
 from videowipe.errors import InvalidInputError
 
 SCHEMA_VERSION = 1
@@ -30,49 +30,8 @@ JSON_FILENAME = "wipe_plan.json"
 MASK_FILENAME = "wipe_plan_masks.npz"
 
 _ACTION_VALUES = ("remove", "keep", "protect")
-_TOP_REGION_FRACTION = 0.30      # mirrors detect._classify_region's top-subtitle threshold
 _PERSISTENT_PRESENCE = 0.80     # plan Rule 6: persistent-overlay safety default
 _COARSE_GAP_SECONDS = 2.0       # plan Rule 8: temporal-coarseness warning threshold
-
-
-# ── helpers ──────────────────────────────────────────────────────────────────
-
-def _sha256_file(path: str, chunk: int = 1 << 20) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for block in iter(lambda: fh.read(chunk), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
-def _assert_bare_name(child: str) -> None:
-    """Reject anything that is not a bare basename (no separator/absolute/``..``)."""
-    if not child or child in (".", "..") or os.path.isabs(child) or child != os.path.basename(child):
-        raise InvalidInputError(f"unsafe plan-relative path: {child!r}")
-
-
-def _child_path(parent: str, child: str) -> str:
-    """Join ``parent``/``child`` and refuse any path that escapes *parent*.
-
-    First rejects non-basename names (absolute, separators, ``.``/``..``).
-    Then resolves both *parent* and the joined *child* to their real paths and
-    verifies the resolved child still lives inside the resolved parent via
-    :func:`os.path.commonpath`. This catches an existing sidecar symlink that
-    points outside the plan directory before any read/write/hash/``np.load``.
-    """
-    _assert_bare_name(child)
-    joined = os.path.join(parent, child)
-    resolved_parent = os.path.realpath(parent)
-    resolved_child = os.path.realpath(joined)
-    try:
-        common = os.path.commonpath([resolved_parent, resolved_child])
-    except ValueError:
-        common = ""
-    if common != resolved_parent:
-        raise InvalidInputError(
-            f"unsafe plan-relative path escapes plan directory: {child!r}"
-        )
-    return joined
 
 
 # ── data types ───────────────────────────────────────────────────────────────
@@ -134,6 +93,37 @@ class Segment:
 
 
 @dataclass
+class SpatialSegment:
+    """Frame interval ``[start, end)`` with inclusive pixel rectangles."""
+
+    start: int
+    end: int
+    boxes: list[tuple[int, int, int, int]]
+
+    def to_dict(self) -> dict:
+        return {"start": self.start, "end": self.end, "boxes": [list(box) for box in self.boxes]}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SpatialSegment:
+        if not isinstance(data, Mapping) or data.keys() != {"start", "end", "boxes"}:
+            raise InvalidInputError("invalid spatial segment fields")
+        start, end, boxes = data["start"], data["end"], data["boxes"]
+        _validate_spatial_segment_fields(start, end, boxes)
+        return cls(start, end, [tuple(box) for box in boxes])
+
+
+def _validate_spatial_segment_fields(start, end, boxes) -> None:
+    if type(start) is not int or type(end) is not int:
+        raise InvalidInputError("spatial segments must be ordered, disjoint frame intervals")
+    if not isinstance(boxes, list) or not 1 <= len(boxes) <= MAX_SPATIAL_BOXES_PER_FRAME:
+        raise InvalidInputError(f"spatial segment requires 1-{MAX_SPATIAL_BOXES_PER_FRAME} boxes")
+    for box in boxes:
+        if (not isinstance(box, (list, tuple)) or len(box) != 4
+                or any(type(v) is not int for v in box)):
+            raise InvalidInputError("spatial box exceeds source or has invalid coordinates")
+
+
+@dataclass
 class Track:
     """One addressable candidate in a plan."""
 
@@ -150,11 +140,12 @@ class Track:
     # In-memory only; never serialized to JSON. Loaded from the sidecar NPZ.
     mask: np.ndarray | None = field(default=None, repr=False)
 
-    spatial_segments: list[dict] | None = field(default=None, repr=False)
+    spatial_segments: list[SpatialSegment] | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict:
         return {
-            **({"spatial_segments": deepcopy(self.spatial_segments)} if self.spatial_segments is not None else {}),
+            **({"spatial_segments": [s.to_dict() for s in self.spatial_segments]}
+               if self.spatial_segments is not None else {}),
             "id": self.id,
             "type": self.type,
             "label": self.label,
@@ -169,6 +160,9 @@ class Track:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> Track:
+        spatial_segments = d.get("spatial_segments")
+        if spatial_segments is not None and not isinstance(spatial_segments, list):
+            raise InvalidInputError("invalid spatial segments")
         return cls(
             id=str(d["id"]),
             type=str(d["type"]),
@@ -183,7 +177,8 @@ class Track:
             decision_reason=str(d["decision_reason"]),
             segments=[Segment.from_value(s) for s in d["segments"]],
             mask_key=str(d["mask_key"]),
-            spatial_segments=d.get("spatial_segments"),
+            spatial_segments=[SpatialSegment.from_dict(s) for s in spatial_segments]
+            if spatial_segments is not None else None,
         )
 
     @property
@@ -286,7 +281,7 @@ def compute_source(video_path: str) -> Source:
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        # Round to match tasks.base.read_frame_info (int(x + 0.5)); truncating
+        # Round to match _media.read_frame_info (int(x + 0.5)); truncating
         # here would make the plan's frame_count one short of STTN's loop bound
         # for non-integer CAP_PROP_FRAME_COUNT, leaving the trailing frame
         # un-inpainted.
@@ -295,7 +290,7 @@ def compute_source(video_path: str) -> Source:
         cap.release()
     return Source(
         basename=os.path.basename(video_path),
-        sha256=_sha256_file(video_path),
+        sha256=sha256_file(video_path),
         width=width,
         height=height,
         fps=fps,
@@ -395,7 +390,7 @@ def _resolve_action(
         return "keep", "explicit-keep"
     _x1, y1, _x2, y2 = candidate.bbox
     cy = (y1 + y2) / 2.0
-    if cy < _TOP_REGION_FRACTION * height and presence_fraction >= _PERSISTENT_PRESENCE:
+    if cy < TOP_REGION_FRACTION * height and presence_fraction >= _PERSISTENT_PRESENCE:
         return "keep", "safety:persistent-top-overlay"
     return ("remove" if candidate.default_remove else "keep"), "default-rule"
 
@@ -461,15 +456,12 @@ def build_wipe_plan(
             if effective_n_valid > 0 else 0.0
         )
 
-        if candidate_samples:
+        if candidate_samples or presence_frames:
             segs = segments_from_presence(effective_samples, presence_frames, frame_count)
             seg_note = (
                 f"{len(segs)} segment(s) from {len(presence_frames)}/"
                 f"{effective_n_valid} samples"
             )
-        elif presence_frames:
-            segs = segments_from_presence(effective_samples, presence_frames, frame_count)
-            seg_note = f"{len(segs)} segment(s) from {len(presence_frames)}/{effective_n_valid} samples"
         else:
             segs = [Segment(0, frame_count)] if frame_count > 0 else []
             seg_note = "full-video (no per-frame evidence)"
@@ -519,36 +511,6 @@ def build_wipe_plan(
     return plan
 
 
-def build_refined_wipe_plan(
-    video_path: str,
-    result: Any,
-    source: Source,
-    *,
-    refine: bool,
-    request: Mapping[str, Any] | None = None,
-    explicit_remove_ids: set[str] | None = None,
-    explicit_keep_ids: set[str] | None = None,
-    loaded_actions: Mapping[str, str] | None = None,
-    progress: Any = None,
-    check_cancelled: Any = None,
-) -> WipePlan:
-    """Compatibility wrapper for the planning-owned refinement flow."""
-    from videowipe.planning import _finalize_result
-
-    return _finalize_result(
-        video_path,
-        result,
-        source,
-        refine=refine,
-        request=request,
-        explicit_remove_ids=explicit_remove_ids,
-        explicit_keep_ids=explicit_keep_ids,
-        loaded_actions=loaded_actions,
-        progress=progress,
-        check_cancelled=check_cancelled,
-    )
-
-
 # ── validation ───────────────────────────────────────────────────────────────
 
 def validate_plan(
@@ -568,8 +530,6 @@ def validate_plan(
         raise InvalidInputError(
             f"mask_asset.filename must be {MASK_FILENAME!r}, got {plan.mask_asset.filename!r}"
         )
-    _assert_bare_name(plan.mask_asset.filename)  # name-only safety check
-
     height = plan.source.height
     width = plan.source.width
     frame_count = plan.source.frame_count
@@ -652,19 +612,14 @@ def validate_plan(
                 raise InvalidInputError("invalid spatial segments")
             end = 0
             for row in t.spatial_segments:
-                if not isinstance(row, dict) or set(row) != {"start", "end", "boxes"}:
+                if not isinstance(row, SpatialSegment):
                     raise InvalidInputError("invalid spatial segment fields")
-                if (type(row["start"]) is not int or type(row["end"]) is not int
-                        or not end <= row["start"] < row["end"] <= frame_count):
+                _validate_spatial_segment_fields(row.start, row.end, row.boxes)
+                if not end <= row.start < row.end <= frame_count:
                     raise InvalidInputError("spatial segments must be ordered, disjoint frame intervals")
-                end = row["end"]
-                if not isinstance(row["boxes"], list) or not 1 <= len(row["boxes"]) <= 64:
-                    raise InvalidInputError("spatial segment requires 1-64 boxes")
-                for box in row["boxes"]:
-                    if (not isinstance(box, (list, tuple)) or len(box) != 4
-                            or any(type(v) is not int for v in box)
-                            or not 0 <= box[0] <= box[2] < width
-                            or not 0 <= box[1] <= box[3] < height):
+                end = row.end
+                for x1, y1, x2, y2 in row.boxes:
+                    if not (0 <= x1 <= x2 < width and 0 <= y1 <= y2 < height):
                         raise InvalidInputError("spatial box exceeds source or has invalid coordinates")
             if t.mask is not None and not np.array_equal(
                 np.asarray(t.mask).reshape(height, width) > 0,
@@ -707,7 +662,10 @@ def save_wipe_plan(plan: WipePlan, output_dir: str) -> tuple[str, str]:
     validate_plan(plan)
     os.makedirs(output_dir, exist_ok=True)
     json_path = os.path.join(output_dir, JSON_FILENAME)
-    npz_path = _child_path(output_dir, plan.mask_asset.filename)
+    npz_path = safe_child_path(
+        output_dir, plan.mask_asset.filename, bare_name_only=True, error_cls=InvalidInputError,
+        message=f"unsafe plan-relative path: {plan.mask_asset.filename!r}",
+    )
 
     masks: dict[str, np.ndarray] = {}
     for t in sorted(plan.tracks, key=lambda x: x.id):
@@ -717,15 +675,16 @@ def save_wipe_plan(plan: WipePlan, output_dir: str) -> tuple[str, str]:
         if arr.ndim == 3:
             arr = arr[:, :, 0]
         masks[t.mask_key] = (arr > 0).astype(np.uint8)
-    np.savez_compressed(npz_path, **masks)
+    with npz_path.open("wb") as stream:
+        np.savez_compressed(stream, **masks)
 
     plan.mask_asset = MaskAsset(
-        filename=plan.mask_asset.filename, sha256=_sha256_file(npz_path)
+        filename=plan.mask_asset.filename, sha256=sha256_file(npz_path)
     )
     with open(json_path, "w", encoding="utf-8") as fh:
         json.dump(plan.to_dict(), fh, indent=2, sort_keys=True)
         fh.write("\n")
-    return json_path, npz_path
+    return json_path, os.path.join(output_dir, plan.mask_asset.filename)
 
 
 def load_wipe_plan(
@@ -745,17 +704,20 @@ def load_wipe_plan(
     if not os.path.isfile(plan_path):
         raise InvalidInputError(f"plan not found: {plan_path}")
     plan_dir = os.path.dirname(plan_path)
-    with open(plan_path, "r", encoding="utf-8") as fh:
+    with open(plan_path, encoding="utf-8") as fh:
         data = json.load(fh)
     try:
         plan = WipePlan.from_dict(data)
     except KeyError as exc:
         raise InvalidInputError(f"plan JSON missing key: {exc}") from exc
 
-    npz_path = _child_path(plan_dir, plan.mask_asset.filename)
+    npz_path = safe_child_path(
+        plan_dir, plan.mask_asset.filename, bare_name_only=True, error_cls=InvalidInputError,
+        message=f"unsafe plan-relative path: {plan.mask_asset.filename!r}",
+    )
     if not os.path.isfile(npz_path):
         raise InvalidInputError(f"mask asset not found: {plan.mask_asset.filename}")
-    actual_sha = _sha256_file(npz_path)
+    actual_sha = sha256_file(npz_path)
     if actual_sha != plan.mask_asset.sha256:
         raise InvalidInputError("mask_asset sha256 mismatch (NPZ modified or corrupted)")
 
@@ -790,11 +752,11 @@ def load_wipe_plan(
 def _spatial_mask(track, shape, frame_index=None, *, active_only=False):
     mask = np.zeros(shape, dtype=np.uint8)
     for row in track.spatial_segments:
-        if frame_index is not None and not row["start"] <= frame_index < row["end"]:
+        if frame_index is not None and not row.start <= frame_index < row.end:
             continue
-        if active_only and not any(s.start < row["end"] and s.end > row["start"] for s in track.segments):
+        if active_only and not any(s.start < row.end and s.end > row.start for s in track.segments):
             continue
-        for x1, y1, x2, y2 in row["boxes"]:
+        for x1, y1, x2, y2 in row.boxes:
             mask[y1:y2+1, x1:x2+1] = 1
     return mask
 
@@ -852,10 +814,7 @@ def _project_mask(
                 spatial = _spatial_mask(track, frame_shape, frame_index)
             np.maximum(mask, spatial, out=mask)
     if feather_radius > 0 and mask.any():
-        flat = mask.astype(np.float32)
-        kernel = max(3, feather_radius * 2 + 1)
-        blurred = cv2.GaussianBlur(flat, (kernel, kernel), feather_radius / 2.0)
-        mask = np.clip(np.where(flat >= 1.0, 1.0, blurred), 0.0, 1.0)
+        mask = feather_mask(mask, feather_radius)
     for index in active_tracks:
         if prepared[index][0].action == "protect":
             mask[prepared[index][1] != 0] = 0
@@ -900,7 +859,7 @@ def execution_masks(
         mask.setflags(write=False)
         return mask
 
-    spatial_starts = {i: [row["start"] for row in track.spatial_segments]
+    spatial_starts = {i: [row.start for row in track.spatial_segments]
                       for i, (track, _) in enumerate(prepared) if track.spatial_segments is not None}
 
     def frame_mask(frame_index: int) -> np.ndarray:
@@ -911,8 +870,8 @@ def execution_masks(
                 continue
             rows = prepared[i][0].spatial_segments
             index = bisect_right(spatial_starts[i], frame_index) - 1
-            changed = (rows[index]["start"] if frame_index < rows[index]["end"]
-                       else rows[index]["end"]) if index >= 0 else 0
+            changed = (rows[index].start if frame_index < rows[index].end
+                       else rows[index].end) if index >= 0 else 0
             boundary = max(boundary or 0, changed)
         # Every frame between joint spatial boundaries has exactly the same
         # alpha. Reuse it instead of blurring a full frame on every video frame.
@@ -946,8 +905,8 @@ def _union_projection(prepared, frame_shape, feather_radius=0):
     result = np.zeros(frame_shape, dtype=np.float32 if feather_radius else np.uint8)
     boundaries = sorted({s.start for track, _ in prepared for s in track.segments}
                         | {s.end for track, _ in prepared for s in track.segments})
-    boundaries = sorted(set(boundaries) | {row[key] for track, _ in prepared
-                         for row in (track.spatial_segments or []) for key in ("start", "end")})
+    boundaries = sorted(set(boundaries) | {boundary for track, _ in prepared
+                         for row in (track.spatial_segments or []) for boundary in (row.start, row.end)})
     for frame in boundaries[:-1]:
         np.maximum(result, _project_mask(prepared, _active_tracks(prepared, frame),
                                         frame_shape, feather_radius, frame), out=result)

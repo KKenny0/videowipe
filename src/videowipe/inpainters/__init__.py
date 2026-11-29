@@ -4,13 +4,13 @@ import shlex
 import subprocess
 import sys
 
-from videowipe.inpainters.base import InpaintJob, InpaintOutcome, Inpainter
+from videowipe.external import ExternalInpainter
+from videowipe.inpainters.base import Inpainter, InpaintJob, InpaintOutcome
 from videowipe.inpainters.registry import (
     InpainterRegistry,
     get_registry,
     register_inpainter,
 )
-from videowipe.external import ExternalInpainter
 from videowipe.inpainters.sttn import STTNInpainter
 
 # Register built-in inpainters. Importing this package makes "sttn" and
@@ -24,7 +24,7 @@ def _make_propainter_inpainter(propainter_dir=None, **_options):
 
     ProPainter is an optional external model; this factory only assembles the
     command string. The wrapper script resolves the ProPainter source directory
-    from ``--propainter-dir`` / ``VIDEOWIPE_PROPINTER_DIR`` at run time. The
+    from ``--propainter-dir`` / ``VIDEOWIPE_PROPAINTER_DIR`` at run time. The
     instance ``name`` is overridden to ``"propainter"`` so benchmark
     output labels the model distinctly from a raw ``--external-command``.
     """
@@ -43,7 +43,7 @@ def _make_propainter_inpainter(propainter_dir=None, **_options):
 
 register_inpainter("propainter", _make_propainter_inpainter)
 
-__all__ = [
+__all__ = [  # noqa: RUF022 - preserve the public export order
     "Inpainter",
     "InpaintJob",
     "InpaintOutcome",

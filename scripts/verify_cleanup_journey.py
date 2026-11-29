@@ -10,7 +10,6 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import resource
 import socket
 import statistics
@@ -19,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from pathlib import Path
 
 import cv2
 import httpx
@@ -59,9 +59,10 @@ def package_identity():
 def serve(args):
     """Test-only counters; these routes never enter the distributed app."""
     import uvicorn
-    from videowipe.server import app as web
-    from videowipe.inpainters import sttn
+
     from videowipe.detect import DBNetDetector
+    from videowipe.inpainters import sttn
+    from videowipe.server import app as web
     os.environ["VIDEOWIPE_JOBS_DIR"] = str(args.output / args.serve / "jobs")
     implementation = package_identity()
     calls = 0
@@ -84,16 +85,33 @@ def serve(args):
 
     @web.app.get("/__acceptance/identity")
     def identity():
-        backend = web._engine._task_impl.backend if web._engine else None
-        runtime = None
-        if backend is not None:
-            runtime = backend.benchmark_metadata() if hasattr(backend, "benchmark_metadata") else {
-                "device": backend.encoder_session.get_providers(),
-                "weight_sha256": {part: sha256(getattr(backend, part + "_session")._model_path)
-                                  for part in ("encoder", "transformer", "decoder")},
-            }
-            runtime["backend"] = type(backend).__name__
-            runtime["precision"] = "float16-autocast" if str(runtime["device"]).startswith("cuda") else "float32"
+        cleanup = getattr(web.app.state, "cleanup_service", None)
+        engine = cleanup.get_engine() if cleanup is not None else web._engine
+        backend = runtime = None
+        if engine is not None and hasattr(engine, "runtime_identity"):
+            backend = getattr(engine._inpainter, "backend", None)
+            if backend is not None:
+                identity = engine.runtime_identity()
+                # Keep the report comparable to runs from the archived baseline.
+                runtime = {key: identity[key] for key in (
+                    "backend", "device", "precision", "weight_sha256", "torch", "threads", "onnxruntime",
+                ) if key in identity}
+        elif engine is not None:
+            # The archived baseline predates the engine runtime adapter.
+            backend = engine._task_impl.backend
+            if backend is not None:
+                if hasattr(backend, "benchmark_metadata"):
+                    runtime = backend.benchmark_metadata()
+                else:
+                    runtime = {
+                        "device": backend.encoder_session.get_providers(),
+                        "weight_sha256": {
+                            part: sha256(getattr(backend, part + "_session")._model_path)
+                            for part in ("encoder", "transformer", "decoder")
+                        },
+                    }
+                runtime["backend"] = type(backend).__name__
+                runtime["precision"] = "float16-autocast" if str(runtime["device"]).startswith("cuda") else "float32"
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         memory = {"peak_rss_bytes": rss * (1 if sys.platform == "darwin" else 1024)}
         if backend is not None and str(getattr(backend, "device", "")) == "mps":
@@ -206,10 +224,11 @@ def journey(client, label, name, video, repetition, cold, output):
 def revision_acceptance(args):
     """Paired SDK exports from automatic plans; hash actual frames before FFmpeg."""
     from copy import deepcopy
+
     from videowipe import WipeEngine, WipeRequest
-    from videowipe.plan import save_wipe_plan, execution_masks
-    from videowipe.server.review import compile_review
     from videowipe.inpainters import sttn
+    from videowipe.plan import execution_masks, save_wipe_plan
+    from videowipe.server.review import compile_review
     implementation = package_identity()
     calls = 0
     original_prediction, original_blend = sttn._process_segment, sttn._blend_frame_regions
@@ -253,7 +272,7 @@ def revision_acceptance(args):
             for name in ('english1', 'chinese1', 'others'):
                 video = ROOT / 'input/detext_examples' / f'{name}.mp4'
                 automatic = engine.plan(WipeRequest(video=video, output_dir=args.output / name / 'automatic'))
-                identity = engine._trial_identity()
+                identity = engine.runtime_identity()
                 target = max(automatic.remove_tracks, key=lambda track: sum(s.end-s.start for s in track.segments))
                 intervals = [segment.to_dict() for segment in target.segments]
                 longest = max(range(len(intervals)), key=lambda i: intervals[i][1]-intervals[i][0])
@@ -267,10 +286,10 @@ def revision_acceptance(args):
                               'segments': [[intervals[longest][0], min(intervals[longest][1], intervals[longest][0]+max(1,round(automatic.source.fps)))]]}
                 edited, _ = compile_review(deepcopy(automatic), selected,
                     segment_overrides={target.id: intervals}, protections=[protection])
-                first_union = execution_masks(automatic, engine._task_impl.feather_radius)[0]
-                edited_union = execution_masks(edited, engine._task_impl.feather_radius)[0]
-                split = int(automatic.source.width * 3 / 16)
-                assert sttn.get_inpaint_mode(automatic.source.height, split, first_union) == sttn.get_inpaint_mode(edited.source.height, split, edited_union)
+                first_union = execution_masks(automatic, engine.feather_radius)[0]
+                edited_union = execution_masks(edited, engine.feather_radius)[0]
+                width, height = automatic.source.width, automatic.source.height
+                assert engine.inpaint_bands(width, height, first_union) == engine.inpaint_bands(width, height, edited_union)
                 for repetition in range(args.repeat):
                     cache = args.output / 'cache' / f'{name}-{repetition}' / 'predictions'
                     assert not cache.exists(), 'use a new output directory for cold-cache acceptance'
@@ -378,9 +397,9 @@ def main():
                         client.get("/jobs/current").raise_for_status()
                         client.delete("/jobs/current").raise_for_status()
                         break
-                    except httpx.HTTPError:
+                    except httpx.HTTPError as exc:
                         if process.poll() is not None or time.monotonic() > deadline:
-                            raise RuntimeError(f"{label} service failed; inspect its log")
+                            raise RuntimeError(f"{label} service failed; inspect its log") from exc
                         time.sleep(0.1)
             for name, video in samples:
                 for repetition in range(args.repeat):
@@ -407,7 +426,7 @@ def main():
         for name, _ in samples:
             before = [row for row in rows["baseline"] if row["sample"] == name]
             after = [row for row in rows["current"] if row["sample"] == name]
-            for a, b in zip(before, after):
+            for a, b in zip(before, after, strict=False):
                 assert a["source"]["sha256"] == b["source"]["sha256"]
                 assert a["execution_evidence_sha256"] == b["execution_evidence_sha256"]
                 assert a["runtime"] == b["runtime"]

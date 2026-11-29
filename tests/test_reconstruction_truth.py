@@ -1,6 +1,6 @@
 """The diagnostic must distinguish text error from surrounding background damage."""
-from pathlib import Path
 import runpy
+from pathlib import Path
 
 import numpy as np
 

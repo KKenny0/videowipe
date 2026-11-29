@@ -2,18 +2,18 @@
 from __future__ import annotations
 
 import os
-import hashlib
-from typing import List
 
 import cv2
 import numpy as np
+
+from videowipe._infra import sha256_file
 
 
 def _detect_backend(weight_path: str) -> str:
     """Detect backend from weight file extension."""
     if weight_path.endswith(".onnx"):
         return "onnx"
-    if weight_path.endswith(".pth") or weight_path.endswith(".pt"):
+    if weight_path.endswith((".pth", ".pt")):
         return "torch"
     raise ValueError(
         f"Unsupported weight file: {weight_path}. Expected .onnx, .pth, or .pt."
@@ -23,7 +23,7 @@ def _detect_backend(weight_path: str) -> str:
 def load_backend(
     weight_path: str,
     device: str = "auto",
-) -> "InpaintBackend":
+) -> InpaintBackend:
     """Load the appropriate backend based on weight file type.
 
     If weight_path ends with .onnx, uses ONNX Runtime.
@@ -42,7 +42,7 @@ class InpaintBackend:
     calling code (task layer) stays backend-agnostic.
     """
 
-    def preprocess(self, frames: List[np.ndarray]) -> np.ndarray:
+    def preprocess(self, frames: list[np.ndarray]) -> np.ndarray:
         """Convert list of (H, W, 3) BGR uint8 frames to (T, 3, H, W) float32 in [-1, 1]."""
         rgb = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in frames]
         arr = np.stack(rgb, axis=0).transpose(0, 3, 1, 2).astype(np.float32)
@@ -70,6 +70,7 @@ class TorchBackend(InpaintBackend):
 
     def __init__(self, weight_path: str, device: str = "auto"):
         import torch
+
         from videowipe.models.sttn import InpaintGenerator
 
         if device == "auto":
@@ -88,18 +89,11 @@ class TorchBackend(InpaintBackend):
         self.model.load_state_dict(data["netG"])
         self.model.eval()
         self._torch = torch
-        self._weight_sha256 = self.benchmark_metadata()["weight_sha256"]
+        self._weight_sha256 = sha256_file(weight_path)
 
     def benchmark_metadata(self) -> dict:
-        if hasattr(self, "_weight_sha256"):
-            return {"device": str(self.device), "torch": self._torch.__version__,
-                    "threads": self._torch.get_num_threads(), "weight_sha256": self._weight_sha256}
-        digest = hashlib.sha256()
-        with open(self.weight_path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(chunk)
         return {"device": str(self.device), "torch": self._torch.__version__,
-                "threads": self._torch.get_num_threads(), "weight_sha256": digest.hexdigest()}
+                "threads": self._torch.get_num_threads(), "weight_sha256": self._weight_sha256}
 
     def encode(self, tensor: np.ndarray) -> np.ndarray:
         torch = self._torch
@@ -188,13 +182,7 @@ class ONNXBackend(InpaintBackend):
         self._enc_name = self.encoder_session.get_inputs()[0].name
         self._trans_name = self.transformer_session.get_inputs()[0].name
         self._dec_name = self.decoder_session.get_inputs()[0].name
-        self._weight_sha256 = {}
-        for path in required:
-            digest = hashlib.sha256()
-            with open(path, "rb") as handle:
-                for chunk in iter(lambda: handle.read(1 << 20), b""):
-                    digest.update(chunk)
-            self._weight_sha256[os.path.basename(path)] = digest.hexdigest()
+        self._weight_sha256 = {os.path.basename(path): sha256_file(path) for path in required}
         self._runtime_version = ort.__version__
 
     def benchmark_metadata(self) -> dict:

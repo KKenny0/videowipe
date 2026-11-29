@@ -386,13 +386,16 @@ class _BaselineCustody:
 
 
 def _evaluator_source_files() -> list[tuple[str, Path]]:
+    package = Path(videowipe.__file__).resolve().parent
     return [
         ("scripts/eval_clean_detection.py", Path(__file__).resolve()),
+        ("src/videowipe/_media.py", package / "_media.py"),
         ("src/videowipe/detect.py", Path(sys.modules["videowipe.detect"].__file__).resolve()),
+        *((f"src/videowipe/detection/{path.name}", path) for path in sorted((package / "detection").glob("*.py"))),
         ("src/videowipe/engine.py", Path(sys.modules["videowipe.engine"].__file__).resolve()),
         ("src/videowipe/plan.py", Path(sys.modules["videowipe.plan"].__file__).resolve()),
         ("src/videowipe/planning.py", Path(sys.modules["videowipe.planning"].__file__).resolve()),
-        ("src/videowipe/weights.py", Path(videowipe.__file__).resolve().parent / "weights.py"),
+        ("src/videowipe/weights.py", package / "weights.py"),
     ]
 
 
@@ -1554,7 +1557,7 @@ def main() -> None:
         for path in videos:
             try:
                 report = _eval_video(path, args.mask_dir, args.detect_mode, args.ocr)
-            except Exception as exc:  # noqa: BLE001 - one bad video must not hide the rest.
+            except Exception as exc:
                 print(f"ERROR processing {path}: {exc}", file=sys.stderr)
                 reports.append(
                     {

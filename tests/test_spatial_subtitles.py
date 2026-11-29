@@ -1,5 +1,7 @@
 """Local subtitle evidence survives review and deterministic plan replay."""
+import json
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import cv2
@@ -7,20 +9,34 @@ import numpy as np
 import pytest
 
 from videowipe.detect import TextBox
+from videowipe.detection import temporal
+from videowipe.detection.temporal import refine_temporal_presence
 from videowipe.errors import InvalidInputError
-from videowipe.plan import (MaskAsset, Segment, Source, TemporalResolution, Track,
-                           WipePlan, execution_masks, is_temporal, load_wipe_plan,
-                           save_wipe_plan, validate_plan, _spatial_mask)
-from videowipe.planning import _add_spatial_segments, refine_temporal_presence
+from videowipe.plan import (
+    MaskAsset,
+    Segment,
+    Source,
+    SpatialSegment,
+    TemporalResolution,
+    Track,
+    WipePlan,
+    _spatial_mask,
+    execution_masks,
+    is_temporal,
+    load_wipe_plan,
+    save_wipe_plan,
+    validate_plan,
+)
+from videowipe.planning import _add_spatial_segments
 from videowipe.server.review import compile_review
-from videowipe.server.app import _trial_key
+from videowipe.server.trial_cache import trial_key
 
 
 def local_plan():
     t = Track('c1', 'subtitle', 'subtitle', 'remove', (0, 0, 19, 9), 1, 1,
               'default', [Segment(0, 6)], 'c1', spatial_segments=[
-                  {'start': 0, 'end': 2, 'boxes': [[1, 2, 5, 6]]},
-                  {'start': 2, 'end': 4, 'boxes': [[12, 2, 16, 6]]}])
+                  SpatialSegment(0, 2, [(1, 2, 5, 6)]),
+                  SpatialSegment(2, 4, [(12, 2, 16, 6)])])
     t.mask = _spatial_mask(t, (10, 20))
     return WipePlan('wipe_plan', 3, Source('x.mp4', 'a'*64, 20, 10, 1, 6), {},
                     TemporalResolution(1, 1, 0), MaskAsset('wipe_plan_masks.npz', ''), [t])
@@ -37,12 +53,17 @@ def test_local_masks_roundtrip_review_protection_and_cache_key(tmp_path):
     saved, _ = save_wipe_plan(plan, str(tmp_path))
     restored = load_wipe_plan(saved)
     assert restored.schema_version == 3
+    assert restored.tracks[0].spatial_segments == plan.tracks[0].spatial_segments
+    assert json.loads(Path(saved).read_text())["tracks"][0]["spatial_segments"] == [
+        {"start": 0, "end": 2, "boxes": [[1, 2, 5, 6]]},
+        {"start": 2, "end": 4, "boxes": [[12, 2, 16, 6]]},
+    ]
     assert all(np.array_equal(frame(i), execution_masks(restored, 1)[1](i)) for i in range(6))
     edited = deepcopy(plan)
-    edited.tracks[0].spatial_segments[0]['boxes'], edited.tracks[0].spatial_segments[1]['boxes'] = (
-        edited.tracks[0].spatial_segments[1]['boxes'], edited.tracks[0].spatial_segments[0]['boxes'])
+    first, second = edited.tracks[0].spatial_segments
+    first.boxes, second.boxes = second.boxes, first.boxes
     assert np.array_equal(edited.tracks[0].mask, plan.tracks[0].mask)
-    assert _trial_key(edited, (0, 6), {}) != _trial_key(plan, (0, 6), {})
+    assert trial_key(edited, (0, 6), {}) != trial_key(plan, (0, 6), {})
     protected, _ = compile_review(deepcopy(plan), protections=[
         {'id': 'p_test', 'bbox': [0, 1, 4, 7], 'segments': [[0, 1]]}])
     assert protected.schema_version == 3
@@ -58,27 +79,56 @@ def test_local_masks_roundtrip_review_protection_and_cache_key(tmp_path):
 
 @pytest.mark.parametrize('mutation', [
     lambda p: setattr(p, 'schema_version', 2),
-    lambda p: p.tracks[0].spatial_segments[0].update(start=True),
-    lambda p: p.tracks[0].spatial_segments[1].update(start=1),
-    lambda p: p.tracks[0].spatial_segments[0].update(boxes=[[0, 0, 20, 9]]),
-    lambda p: p.tracks[0].spatial_segments[0].update(boxes=[]),
+    lambda p: setattr(p.tracks[0].spatial_segments[0], 'start', True),
+    lambda p: setattr(p.tracks[0].spatial_segments[1], 'start', 1),
+    lambda p: setattr(p.tracks[0].spatial_segments[0], 'boxes', [(0, 0, 20, 9)]),
+    lambda p: setattr(p.tracks[0].spatial_segments[0], 'boxes', []),
+    lambda p: p.tracks[0].spatial_segments.append({}),
     lambda p: p.tracks[0].mask.fill(1),
 ])
 def test_local_mask_rejects_ambiguous_or_unbounded_evidence(mutation):
-    plan = local_plan(); mutation(plan)
-    with pytest.raises(InvalidInputError): validate_plan(plan)
+    plan = local_plan()
+    mutation(plan)
+    with pytest.raises(InvalidInputError):
+        validate_plan(plan)
+
+
+@pytest.mark.parametrize("spatial_segments", [
+    {},
+    [None],
+    [{"start": 0, "end": 2, "boxes": [[1, 2, 5, 6]], "extra": 1}],
+    [{"start": True, "end": 2, "boxes": [[1, 2, 5, 6]]}],
+    [{"start": 0, "end": "2", "boxes": [[1, 2, 5, 6]]}],
+    [{"start": 0, "end": 2, "boxes": {"box": [1, 2, 5, 6]}}],
+    [{"start": 0, "end": 2, "boxes": ["1256"]}],
+    [{"start": 0, "end": 2, "boxes": [[1.0, 2, 5, 6]]}],
+    [{"start": 0, "end": 2, "boxes": [[1, 2, 20, 6]]}],
+])
+def test_load_rejects_malformed_spatial_segment_json(tmp_path, spatial_segments):
+    saved, _ = save_wipe_plan(local_plan(), str(tmp_path))
+    path = Path(saved)
+    data = json.loads(path.read_text())
+    data["tracks"][0]["spatial_segments"] = spatial_segments
+    path.write_text(json.dumps(data))
+
+    with pytest.raises(InvalidInputError):
+        load_wipe_plan(saved, load_masks=False)
 
 
 def test_dense_detections_are_scoped_to_current_frame_and_subtitle():
     from videowipe.detect import TextBox
     from videowipe.planning import _add_spatial_segments
-    plan = local_plan(); plan.tracks[0].bbox = (1, 3, 18, 8)
-    box = lambda x, y: TextBox(np.array([[x,y],[x+2,y],[x+2,y+1],[x,y+1]]), .9)
+    plan = local_plan()
+    plan.tracks[0].bbox = (1, 3, 18, 8)
+
+    def box(x, y):
+        return TextBox(np.array([[x,y],[x+2,y],[x+2,y+1],[x,y+1]]), .9)
+
     result = SimpleNamespace(frame_shape=(10, 20), candidates=[
         SimpleNamespace(id='c1', type='subtitle', detector_backed=True)],
         sampled_frame_boxes={0: [box(2, 4), box(12, 0)], 1: [box(2, 4)], 2: []})
     _add_spatial_segments(plan, result)
-    assert [(r['start'], r['end']) for r in plan.tracks[0].spatial_segments] == [(0, 2)]
+    assert [(r.start, r.end) for r in plan.tracks[0].spatial_segments] == [(0, 2)]
     assert not execution_masks(plan)[1](2).any()
     assert len(plan.tracks) == 1
 
@@ -86,9 +136,13 @@ def test_dense_detections_are_scoped_to_current_frame_and_subtitle():
 def test_height_stabilization_keeps_current_width_and_stops_at_gaps():
     from videowipe.detect import TextBox
     from videowipe.planning import _add_spatial_segments
-    plan = local_plan(); plan.source = Source('x.mp4', 'a'*64, 400, 200, 8, 6)
+    plan = local_plan()
+    plan.source = Source('x.mp4', 'a'*64, 400, 200, 8, 6)
     plan.tracks[0].bbox = (30, 90, 180, 145)
-    box = lambda x1,y1,x2,y2: TextBox(np.array([[x1,y1],[x2,y1],[x2,y2],[x1,y2]]), .9)
+
+    def box(x1, y1, x2, y2):
+        return TextBox(np.array([[x1,y1],[x2,y1],[x2,y2],[x1,y2]]), .9)
+
     result = SimpleNamespace(frame_shape=(200, 400), candidates=[
         SimpleNamespace(id='c1', type='subtitle', detector_backed=True)],
         sampled_frame_boxes={0: [box(50,100,150,130)], 1: [box(80,105,130,125)],
@@ -101,20 +155,20 @@ def test_height_stabilization_keeps_current_width_and_stops_at_gaps():
     assert mask(3)[95,100] == 0  # A gap breaks height propagation too.
 
 
-def test_web_actual_mask_replays_local_evidence_and_rejects_stale_revision(tmp_path, monkeypatch):
+def test_web_actual_mask_replays_local_evidence_and_rejects_stale_revision(tmp_path):
     import cv2
     from fastapi.testclient import TestClient
-    from videowipe.server import app as web
-    from videowipe.server.jobs import Job
-    plan = local_plan(); save_wipe_plan(plan, str(tmp_path))
+
+    from videowipe.server.app import create_app
+    from videowipe.server.jobs import Job, JobStore
+    plan = local_plan()
+    save_wipe_plan(plan, str(tmp_path))
     job = Job('a'*32, str(tmp_path/'x.mp4'), str(tmp_path),
               reviewed_plan_path=str(tmp_path/'wipe_plan.json'), compiled_review_revision=2,
               review_revision=2, final_plan_ready=True)
-    monkeypatch.setattr(web, '_jobs_root', lambda: str(tmp_path))
-    monkeypatch.setattr(web, 'get_job', lambda _: job)
-    monkeypatch.setattr(web, '_get_engine', lambda: SimpleNamespace(
-        _task_impl=SimpleNamespace(feather_radius=1)))
-    client = TestClient(web.app)
+    store = JobStore(lambda: tmp_path)
+    store.jobs[job.id] = job
+    client = TestClient(create_app(store=store, engine=SimpleNamespace(feather_radius=1)))
     for index, point in ((0, (3, 3)), (2, (3, 14))):
         response = client.get(f'/jobs/{job.id}/mask?frame_index={index}&revision=2')
         assert response.status_code == 200, response.text
@@ -126,12 +180,14 @@ def test_web_actual_mask_replays_local_evidence_and_rejects_stale_revision(tmp_p
 
 def test_interpolated_boundary_frames_are_checked_but_known_empty_frames_stay_empty(tmp_path):
     import cv2
+
     from videowipe.detect import TextBox
     from videowipe.planning import _add_spatial_segments
     plan = local_plan()
     video = tmp_path/'boundary.mp4'
     writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'mp4v'), 1, (20, 10))
-    for _ in range(6): writer.write(np.zeros((10, 20, 3), np.uint8))
+    for _ in range(6):
+        writer.write(np.zeros((10, 20, 3), np.uint8))
     writer.release()
     box = TextBox(np.array([[3,3],[8,3],[8,6],[3,6]]), .9)
     calls = []
@@ -148,7 +204,7 @@ def test_interpolated_boundary_frames_are_checked_but_known_empty_frames_stay_em
 
 
 def test_descender_outline_requires_local_white_glyph_evidence():
-    from videowipe.planning import _descender_extensions
+    from videowipe.detection.temporal import _descender_extensions
     frame = np.full((40,80,3), 50, np.uint8)
     frame[15:25,30:35] = 0  # Narrow black descender crosses lower core y=22.
     frame[15:20,31:34] = 255
@@ -164,6 +220,7 @@ def test_descender_outline_requires_local_white_glyph_evidence():
 
 def test_descender_evidence_reaches_saved_plan_core(tmp_path):
     import cv2
+
     from videowipe.detect import TextBox
     from videowipe.planning import _add_spatial_segments
     video = tmp_path/'outline.avi'
@@ -175,10 +232,12 @@ def test_descender_evidence_reaches_saved_plan_core(tmp_path):
     for _ in range(6):
         writer.write(frame)
     writer.release()
-    plan = local_plan(); plan.source = Source('outline.avi','a'*64,80,40,25,6)
+    plan = local_plan()
+    plan.source = Source('outline.avi','a'*64,80,40,25,6)
     plan.tracks[0].bbox = (10,10,70,22)
     box = TextBox(np.array([[30,14],[34,14],[34,18],[30,18]]), .9)
-    evidence = {i:[] for i in range(6)}; evidence[0] = [box]
+    evidence = {i:[] for i in range(6)}
+    evidence[0] = [box]
     result = SimpleNamespace(frame_shape=(40,80), candidates=[
         SimpleNamespace(id='c1',type='subtitle',detector_backed=True)],sampled_frame_boxes=evidence)
     _add_spatial_segments(plan,result,video_path=str(video))
@@ -191,7 +250,7 @@ def test_descender_evidence_reaches_saved_plan_core(tmp_path):
 
 @pytest.mark.parametrize('color', [(0,255,255), (255,255,0), (0,0,255), (110,110,110)])
 def test_descender_recovery_does_not_treat_colored_text_as_white(color):
-    from videowipe.planning import _descender_extensions
+    from videowipe.detection.temporal import _descender_extensions
     frame = np.full((40,80,3),50,np.uint8)
     frame[15:25,30:35] = 0
     frame[15:20,31:34] = color
@@ -243,7 +302,7 @@ def test_silent_short_gap_stays_open_when_flanks_disagree():
 
 
 def test_leading_glyph_extension_recovers_clipped_first_letter():
-    from videowipe.planning import _leading_extensions
+    from videowipe.detection.temporal import _leading_extensions
     frame = np.full((40,80,3), 50, np.uint8)
     frame[15:25,42:47] = 255  # Leading glyph missed by the detector box.
     boxes = [[50,10,70,22]]
@@ -259,6 +318,7 @@ def test_leading_glyph_extension_recovers_clipped_first_letter():
 
 def test_leading_glyph_evidence_reaches_saved_plan_core(tmp_path):
     import cv2
+
     from videowipe.detect import TextBox
     from videowipe.planning import _add_spatial_segments
     video = tmp_path/'leading.avi'
@@ -285,7 +345,7 @@ def test_leading_glyph_evidence_reaches_saved_plan_core(tmp_path):
 
 
 def test_white_descender_with_dark_edge_is_not_left_in_feather():
-    from videowipe.planning import _descender_extensions
+    from videowipe.detection.temporal import _descender_extensions
     frame = np.full((40,80,3),110,np.uint8)
     frame[15:25,30:35] = 255
     frame[22:24,30:35] = 150  # Antialiasing must still connect to the bright body.
@@ -300,7 +360,7 @@ def test_white_descender_with_dark_edge_is_not_left_in_feather():
 
 
 def test_white_tail_uses_glyph_evidence_above_shrinking_lower_edge():
-    from videowipe.planning import _descender_extensions
+    from videowipe.detection.temporal import _descender_extensions
     frame = np.full((80,100,3),110,np.uint8)
     frame[20:46,40:45] = 255
     frame[20:26,39] = 0  # Contrast is above the old eight-pixel strip.
@@ -577,7 +637,7 @@ def test_boundary_zone_probe_stops_on_empty_frames(tmp_path):
     video = tmp_path / 'late-empty.avi'
     writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'FFV1'), 8, (400, 200))
     assert writer.isOpened()
-    for i in range(8):
+    for _i in range(8):
         writer.write(np.full((200, 400, 3), 60, np.uint8))
     writer.release()
     plan = _gap_plan([Segment(3, 6)])
@@ -740,8 +800,9 @@ def test_gap_recovery_failure_stays_negative_on_repeat(tmp_path):
 
 
 def test_recovery_does_not_swallow_cancellation(tmp_path):
-    from videowipe.errors import ProcessingCancelledError
     import pytest
+
+    from videowipe.errors import ProcessingCancelledError
     video = tmp_path / 'cancel.avi'
     _flash_video(video, frames=9)
     class Detector:
@@ -776,14 +837,13 @@ def test_faint_glyph_recovery_amplifies_current_frame_contrast():
 
 
 def test_same_restoration_family_cannot_confirm_itself(monkeypatch):
-    import videowipe.detect as detect
     frame = np.zeros((120, 600, 3), np.uint8)
     box = TextBox(np.array([[50, 40], [320, 40], [320, 85], [50, 85]]), .9)
-    monkeypatch.setattr(detect, '_contrast_restored_variants',
+    monkeypatch.setattr(temporal, '_contrast_restored_variants',
                         lambda crop: [('highpass', crop), ('highpass', crop)])
 
     class Detector:
         def detect(self, image):
             return [box]
 
-    assert not detect._contrast_recovered_boxes(Detector(), frame, (0, 0, 599, 119))
+    assert not temporal.contrast_recovered_boxes(Detector(), frame, (0, 0, 599, 119))

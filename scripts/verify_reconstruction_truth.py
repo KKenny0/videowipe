@@ -5,13 +5,14 @@ Uses decoded upper bands from existing samples, preserving them as exact truth.
 """
 import hashlib
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import cv2
 import numpy as np
 
 from videowipe import WipeEngine
+from videowipe._config import STTN_BAND_RATIO
 from videowipe.inpainters import sttn
 
 
@@ -34,7 +35,7 @@ def main():
     reports = []
     with WipeEngine(task='clean', device='mps') as engine:
         engine._ensure_model()
-        backend = engine._task_impl.inpainter.backend
+        backend = engine._inpainter.backend
         for sample in ('english1', 'others', 'chinese1'):
             folder = out / sample
             folder.mkdir(exist_ok=True)
@@ -46,7 +47,7 @@ def main():
                 assert ok
                 if index >= 100:
                     y = int(frame.shape[0] * .2)
-                    height = int(frame.shape[1] * 3 / 16)
+                    height = int(frame.shape[1] * STTN_BAND_RATIO)
                     truth.append(cv2.resize(frame[y:y+height], (640, 120)))
             cap.release()
             truth = np.asarray(truth)
@@ -95,11 +96,12 @@ def main():
             try:
                 for j in range(50):
                     panels=[clean[j].copy(),contaminated[j].copy(),variants['padding_0'][j].copy(),variants['padding_5'][j].copy()]
-                    for panel,label in zip(panels,['truth','subtitle input','padding 0','padding 5']):
+                    for panel,label in zip(panels,['truth','subtitle input','padding 0','padding 5'], strict=False):
                         cv2.putText(panel,label,(5,16),cv2.FONT_HERSHEY_SIMPLEX,.45,(0,255,255),1)
                     image=np.vstack(panels)
                     pipe.stdin.write(image.tobytes())
-                    if j in (10,24,25,35):cv2.imwrite(str(folder/f'frame-{j}.png'),image)
+                    if j in (10,24,25,35):
+                        cv2.imwrite(str(folder/f'frame-{j}.png'),image)
             finally:
                 pipe.stdin.close()
                 assert pipe.wait()==0

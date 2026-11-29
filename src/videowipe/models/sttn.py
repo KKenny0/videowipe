@@ -1,17 +1,20 @@
 ''' Spatial-Temporal Transformer Networks
 '''
+import logging
 import math
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from videowipe.core.spectral_norm import spectral_norm as _spectral_norm
+from videowipe.models.spectral_norm import spectral_norm as _spectral_norm
+
+logger = logging.getLogger(__name__)
 
 
 class BaseNetwork(nn.Module):
     def __init__(self):
-        super(BaseNetwork, self).__init__()
+        super().__init__()
 
     def print_network(self):
         if isinstance(self, list):
@@ -19,8 +22,8 @@ class BaseNetwork(nn.Module):
         num_params = 0
         for param in self.parameters():
             num_params += param.numel()
-        print('Network [%s] was created. Total number of parameters: %.1f million. '
-              'To see the architecture, do print(network).' % (type(self).__name__, num_params / 1000000))
+        logger.info("Network [%s] was created with %.1f million parameters",
+                    type(self).__name__, num_params / 1_000_000)
 
     def init_weights(self, init_type='normal', gain=0.02):
         '''
@@ -50,7 +53,7 @@ class BaseNetwork(nn.Module):
                     m.reset_parameters()
                 else:
                     raise NotImplementedError(
-                        'initialization method [%s] is not implemented' % init_type)
+                        f'initialization method [{init_type}] is not implemented')
                 if hasattr(m, 'bias') and m.bias is not None:
                     nn.init.constant_(m.bias.data, 0.0)
 
@@ -64,7 +67,7 @@ class BaseNetwork(nn.Module):
 
 class InpaintGenerator(BaseNetwork):
     def __init__(self, init_weights=True):
-        super(InpaintGenerator, self).__init__()
+        super().__init__()
         channel = 256
         stack_num = 8
         patchsize = [(80, 15), (32, 6), (10, 5), (5, 3)]
@@ -110,7 +113,7 @@ class InpaintGenerator(BaseNetwork):
         return output
 
     def infer(self, feat):
-        t, c, _, _ = feat.size()
+        _t, c, _, _ = feat.size()
         for block in self.transformer:
             feat = block(feat, b=1, c=c)
         return feat
@@ -175,7 +178,7 @@ class MultiHeadedAttention(nn.Module):
         for (width, height), query, key, value in zip(self.patchsize,
                                                       torch.chunk(_query, len(self.patchsize), dim=1), torch.chunk(
                                                           _key, len(self.patchsize), dim=1),
-                                                      torch.chunk(_value, len(self.patchsize), dim=1)):
+                                                      torch.chunk(_value, len(self.patchsize), dim=1), strict=False):
             out_w, out_h = w // width, h // height
 
             # 1) embedding and reshape
@@ -201,7 +204,7 @@ class MultiHeadedAttention(nn.Module):
 # Standard 2 layerd FFN of transformer
 class FeedForward(nn.Module):
     def __init__(self, d_model):
-        super(FeedForward, self).__init__()
+        super().__init__()
         # We set d_ff as a default to 2048
         self.conv = nn.Sequential(
             nn.Conv2d(d_model, d_model, kernel_size=3, padding=2, dilation=2),
@@ -236,7 +239,7 @@ class TransformerBlock(nn.Module):
 
 class Discriminator(BaseNetwork):
     def __init__(self, in_channels=3, use_sigmoid=False, use_spectral_norm=True, init_weights=True):
-        super(Discriminator, self).__init__()
+        super().__init__()
         self.use_sigmoid = use_sigmoid
         nf = 64
 

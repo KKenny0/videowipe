@@ -5,7 +5,7 @@ import torch
 from torch.nn.functional import normalize
 
 
-class SpectralNorm(object):
+class SpectralNorm:
     # Invariant before and after each forward call:
     #   u = normalize(W @ v)
     # NB: At initialization, this invariant is not enforced
@@ -21,7 +21,7 @@ class SpectralNorm(object):
         self.dim = dim
         if n_power_iterations <= 0:
             raise ValueError('Expected n_power_iterations to be positive, but '
-                             'got n_power_iterations={}'.format(n_power_iterations))
+                             f'got n_power_iterations={n_power_iterations}')
         self.n_power_iterations = n_power_iterations
         self.eps = eps
 
@@ -107,10 +107,10 @@ class SpectralNorm(object):
 
     @staticmethod
     def apply(module, name, n_power_iterations, dim, eps):
-        for k, hook in module._forward_pre_hooks.items():
+        for _k, hook in module._forward_pre_hooks.items():
             if isinstance(hook, SpectralNorm) and hook.name == name:
                 raise RuntimeError("Cannot register two spectral_norm hooks on "
-                                   "the same parameter {}".format(name))
+                                   f"the same parameter {name}")
 
         fn = SpectralNorm(name, n_power_iterations, dim, eps)
         weight = module._parameters[name]
@@ -143,7 +143,7 @@ class SpectralNorm(object):
 
 # This is a top level class because Py2 pickle doesn't like inner class nor an
 # instancemethod.
-class SpectralNormLoadStateDictPreHook(object):
+class SpectralNormLoadStateDictPreHook:
     # See docstring of SpectralNorm._version on the changes to spectral_norm.
     def __init__(self, fn):
         self.fn = fn
@@ -161,19 +161,20 @@ class SpectralNormLoadStateDictPreHook(object):
         fn = self.fn
         version = local_metadata.get('spectral_norm', {}).get(fn.name + '.version', None)
         if version is None or version < 1:
+            # Preserve the legacy checkpoint's tensor lookups and shape check.
             with torch.no_grad():
                 weight_orig = state_dict[prefix + fn.name + '_orig']
                 # weight = state_dict.pop(prefix + fn.name)
                 # sigma = (weight_orig / weight).mean()
-                weight_mat = fn.reshape_weight_to_matrix(weight_orig)
-                u = state_dict[prefix + fn.name + '_u']
+                _weight_mat = fn.reshape_weight_to_matrix(weight_orig)
+                _u = state_dict[prefix + fn.name + '_u']
                 # v = fn._solve_v_and_rescale(weight_mat, u, sigma)
                 # state_dict[prefix + fn.name + '_v'] = v
 
 
 # This is a top level class because Py2 pickle doesn't like inner class nor an
 # instancemethod.
-class SpectralNormStateDictHook(object):
+class SpectralNormStateDictHook:
     # See docstring of SpectralNorm._version on the changes to spectral_norm.
     def __init__(self, fn):
         self.fn = fn
@@ -183,7 +184,7 @@ class SpectralNormStateDictHook(object):
             local_metadata['spectral_norm'] = {}
         key = self.fn.name + '.version'
         if key in local_metadata['spectral_norm']:
-            raise RuntimeError("Unexpected key in metadata['spectral_norm']: {}".format(key))
+            raise RuntimeError(f"Unexpected key in metadata['spectral_norm']: {key}")
         local_metadata['spectral_norm'][key] = self.fn._version
 
 
@@ -257,8 +258,7 @@ def remove_spectral_norm(module, name='weight'):
             del module._forward_pre_hooks[k]
             return module
 
-    raise ValueError("spectral_norm of '{}' not found in {}".format(
-        name, module))
+    raise ValueError(f"spectral_norm of '{name}' not found in {module}")
 
 
 def use_spectral_norm(module, use_sn=False):

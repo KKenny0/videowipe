@@ -56,6 +56,7 @@ def test_sdk_and_saved_diagnostics_distinguish_outcomes(tmp_path, monkeypatch, c
     assert decision['selection_source'] == ('agent' if status == 'success' else 'local_rules')
     saved = json.loads((output_dir / 'agent_decision.json').read_text())
     plan = load_wipe_plan(str(output_dir / 'wipe_plan.json'))
+    assert str(output_dir / 'agent_decision.json') in result.artifacts
     assert decision == saved == plan.request['agent_decision'] == result.to_dict()['agent_decision']
     assert bool(plan.remove_tracks) == (output != '{"remove":[]}')
     if status in {'not_requested', 'command_unavailable'}:
@@ -168,8 +169,7 @@ def test_cli_reports_actual_outcome_without_subprocess_output(tmp_path):
 
 @pytest.mark.parametrize('stage', ['source_identity', 'artifacts', 'confirmation'])
 def test_agent_status_survives_a_later_planning_failure(tmp_path, monkeypatch, stage):
-    from videowipe import ProcessingError
-    from videowipe import planning
+    from videowipe import ProcessingError, planning
     source, detector = source_and_detector(tmp_path)
     monkeypatch.setattr(agents.shutil, 'which', lambda _: '/agent')
     monkeypatch.setattr(agents.subprocess, 'run', lambda *a, **k: SimpleNamespace(

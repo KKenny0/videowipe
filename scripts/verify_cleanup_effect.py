@@ -10,9 +10,9 @@ import hashlib
 import html
 import json
 import os
-from pathlib import Path
 import subprocess
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -152,7 +152,7 @@ def render_page(output, report):
 <p>本页是维护验收材料；素材性质以各案例来源为准，没有自动质量评分。</p>''' + ''.join(cards), encoding='utf-8')
 
 
-def run_case(client, web, name, output, capture, observation, baseline=None, edit=None, source=None, material_note=None, row=None, expectations=None):
+def run_case(client, engine, name, output, capture, observation, baseline=None, edit=None, source=None, material_note=None, row=None, expectations=None):
     row = {} if row is None else row
     row.update(case=name, stage='input', correction_rounds=0, edit=edit,
                request_goal='移除字幕，保留非目标内容及顶部标记',
@@ -262,7 +262,7 @@ def run_case(client, web, name, output, capture, observation, baseline=None, edi
     for endpoint, params in [('result-video', {}), ('trial-video', {'trial_id': done['trial']['id']})]:
         assert client.get(f'/jobs/{job_id}/{endpoint}', params=params, headers={'Range':'bytes=0-15'}).status_code == 206
     checks = {'trial_full_preencode_equal': parity, 'trial_full_plan_equal': True,
-              'parity_mismatch_frames': [i + first for i, (a, b) in enumerate(zip(full_capture[first:last], trial_capture)) if a != b],
+              'parity_mismatch_frames': [i + first for i, (a, b) in enumerate(zip(full_capture[first:last], trial_capture, strict=True)) if a != b],
               'zero_alpha_preserved': True, 'full_decoded_frames': len(full_capture),
               'empty_execution_frames': sum(n['alpha_pixels'] == 0 for n in full_capture),
               'explicit_protected_pixels_checked': sum(n['protected_pixels_checked'] for n in full_capture)}
@@ -271,7 +271,7 @@ def run_case(client, web, name, output, capture, observation, baseline=None, edi
     if annotated:
         from videowipe.plan import execution_masks
         keep_ids = [v['id'] for v in annotated['objects'] if v['action'] == 'keep']
-        static_alpha, alpha_at = execution_masks(executed, web._get_engine()._task_impl.feather_radius)
+        static_alpha, alpha_at = execution_masks(executed, engine.feather_radius)
         overlaps = []
         for frame in annotated['frames']:
             labels = cv2.imread(str(ROOT / 'input/detext_examples' / frame['mask']), cv2.IMREAD_UNCHANGED)
@@ -340,10 +340,11 @@ def main():
             if baseline['effect_review']['status'] != 'fail' or baseline['correction_rounds'] != 0:
                 parser.error('correction requires a reviewed default failure with zero previous corrections')
     output.mkdir(parents=True, exist_ok=False)
-    os.environ['VIDEOWIPE_JOBS_DIR'] = str(output / 'jobs')
     from fastapi.testclient import TestClient
-    from videowipe.server import app as web
+
+    from videowipe import WipeEngine
     from videowipe.inpainters import sttn
+    from videowipe.server.app import create_app
     implementation = {str(p.relative_to(ROOT)): sha256(p) for p in sorted((ROOT/'src/videowipe').rglob('*.py'))}
     report = {'scope': 'real product HTTP handlers via in-process transport; real detector and STTN; not a browser usability test',
               'git_head': subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip(),
@@ -365,12 +366,14 @@ def main():
         return frame
     sttn._blend_frame_regions = observe
     try:
-        with TestClient(web.app) as client:
+        with WipeEngine(task='clean') as engine, TestClient(
+            create_app(jobs_dir=output / 'jobs', engine=engine),
+        ) as client:
             for name in names:
                 print(f'START {name}', flush=True)
                 row = {'case': name, 'stage': 'input', 'effect_review': {'status': 'unverified'}}
                 try:
-                    run_case(client, web, name, output, capture, observation, baselines.get(name), edits.get(name), args.source, args.material_note, row=row, expectations=expectations)
+                    run_case(client, engine, name, output, capture, observation, baselines.get(name), edits.get(name), args.source, args.material_note, row=row, expectations=expectations)
                 except Exception as exc:
                     row['error'] = repr(exc)
                     report['cases'].append(row)
@@ -386,8 +389,6 @@ def main():
         assert implementation == {str(p.relative_to(ROOT)): sha256(p) for p in sorted((ROOT/'src/videowipe').rglob('*.py'))}
     finally:
         sttn._blend_frame_regions = original_blend
-        if web._engine:
-            web._engine.cleanup()
 
 
 if __name__ == '__main__':

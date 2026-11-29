@@ -65,7 +65,7 @@ def _draw_subtitle(frame: np.ndarray, glyph: np.ndarray) -> None:
                     for char in text]
         cursor = (WIDTH - sum(advances)) // 2
         stencil = np.zeros(frame.shape[:2], np.uint8)
-        for position, (char, advance) in enumerate(zip(text, advances)):
+        for position, (char, advance) in enumerate(zip(text, advances, strict=False)):
             color = (255, 255, 255) if position % 2 == 0 else (0, 255, 255)
             for target, value, thickness in ((frame, (0, 0, 0), 9),
                                               (frame, color, 3),

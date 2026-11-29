@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-from pathlib import Path
 import threading
-import uuid
 import warnings
 import zipfile
+from pathlib import Path
 
 import numpy as np
 
-TASK_LIMIT = 512 * 1024 * 1024
-TOTAL_LIMIT = 2 * 1024 * 1024 * 1024
+from videowipe._config import (
+    PREDICTION_CACHE_TASK_BYTES,
+    PREDICTION_CACHE_TOTAL_BYTES,
+    STTN_INPUT_HEIGHT,
+    STTN_INPUT_WIDTH,
+)
+from videowipe._infra import atomic_binary_writer
+
 # ponytail: one local server process; add cross-process locking before multi-worker support.
 _write_lock = threading.Lock()
 
@@ -42,10 +46,10 @@ class PredictionCache:
             with zipfile.ZipFile(path) as archive:
                 if len(archive.namelist()) != 3 or set(archive.namelist()) != {"pixels.npy", "valid.npy", "checksum.npy"}:
                     raise ValueError("unknown cache entries")
-                if sum(i.file_size for i in archive.infolist()) > count * (640*120*3 + 1) + 4096:
+                if sum(i.file_size for i in archive.infolist()) > count * (STTN_INPUT_WIDTH * STTN_INPUT_HEIGHT * 3 + 1) + 4096:
                     raise ValueError("oversized cache entry")
                 # Validate array headers before numpy can allocate their claimed shapes.
-                for name, shape, dtype in (("pixels.npy", (count, 120, 640, 3), np.uint8),
+                for name, shape, dtype in (("pixels.npy", (count, STTN_INPUT_HEIGHT, STTN_INPUT_WIDTH, 3), np.uint8),
                                            ("valid.npy", (count,), np.bool_),
                                            ("checksum.npy", (32,), np.uint8)):
                     with archive.open(name) as member:
@@ -61,7 +65,7 @@ class PredictionCache:
                             raise ValueError("invalid prediction array size")
             with np.load(path, allow_pickle=False) as stored:
                 pixels, valid, checksum = stored['pixels'], stored['valid'], stored['checksum']
-            if pixels.shape != (count, 120, 640, 3) or pixels.dtype != np.uint8:
+            if pixels.shape != (count, STTN_INPUT_HEIGHT, STTN_INPUT_WIDTH, 3) or pixels.dtype != np.uint8:
                 raise ValueError("invalid prediction shape or dtype")
             if valid.shape != (count,) or valid.dtype != np.bool_:
                 raise ValueError("invalid prediction frame markers")
@@ -74,13 +78,12 @@ class PredictionCache:
         except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
             self.corrupt += 1
             self.misses += 1
-            warnings.warn(f"Corrupt prediction cache ignored: {path.name}", RuntimeWarning)
+            warnings.warn(f"Corrupt prediction cache ignored: {path.name}", RuntimeWarning, stacklevel=1)
             return None
 
     def write(self, key, frames):
-        temporary = None
         try:
-            pixels = np.zeros((len(frames), 120, 640, 3), dtype=np.uint8)
+            pixels = np.zeros((len(frames), STTN_INPUT_HEIGHT, STTN_INPUT_WIDTH, 3), dtype=np.uint8)
             valid = np.asarray([frame is not None for frame in frames], dtype=np.bool_)
             for i, frame in enumerate(frames):
                 if frame is not None:
@@ -98,23 +101,14 @@ class PredictionCache:
                 sizes = {directory: sum(p.stat().st_size for p in directory.glob('*')
                                          if p.suffix in {'.npz', '.tmp'} and p.is_file() and not p.is_symlink()) for directory in directories}
                 expected = pixels.nbytes + valid.nbytes + 4096
-                if sizes[self.directory] + expected > TASK_LIMIT or sum(sizes.values()) + expected > TOTAL_LIMIT:
+                if (sizes[self.directory] + expected > PREDICTION_CACHE_TASK_BYTES
+                        or sum(sizes.values()) + expected > PREDICTION_CACHE_TOTAL_BYTES):
                     return
-                temporary = self.directory / f".{uuid.uuid4().hex}.tmp"
-                with temporary.open('xb') as stream:
-                    np.savez(stream, pixels=pixels, valid=valid, checksum=checksum)
-                    stream.flush()
-                    os.fsync(stream.fileno())
                 destination = self.directory / f"{key}.npz"
                 if destination.is_symlink():
                     return
-                os.replace(temporary, destination)
+                with atomic_binary_writer(destination) as stream:
+                    np.savez(stream, pixels=pixels, valid=valid, checksum=checksum)
                 self.writes += 1
         except OSError:
-            warnings.warn("Prediction cache write skipped; processing continues", RuntimeWarning)
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            warnings.warn("Prediction cache write skipped; processing continues", RuntimeWarning, stacklevel=1)

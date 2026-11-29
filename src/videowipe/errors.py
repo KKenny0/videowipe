@@ -1,8 +1,6 @@
 """Stable public exceptions for the VideoWipe SDK."""
 from __future__ import annotations
 
-from typing import Optional
-
 
 class WipeError(RuntimeError):
     """Base class for errors exposed by :meth:`WipeEngine.run`.
@@ -18,9 +16,9 @@ class WipeError(RuntimeError):
         self,
         message: str,
         *,
-        code: Optional[str] = None,
+        code: str | None = None,
         retryable: bool = False,
-        cause: Optional[BaseException] = None,
+        cause: BaseException | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code or type(self).code

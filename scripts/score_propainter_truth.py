@@ -9,7 +9,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-
 from verify_reconstruction_truth import score
 
 
@@ -35,7 +34,7 @@ def main():
     destination.write_text(json.dumps(metrics, indent=2))
     for j in (10, 24, 25, 35):
         panels = [truth[j].copy(), dirty[j].copy(), result[j].copy()]
-        for panel, label in zip(panels, ('truth', 'subtitle input', 'ProPainter')):
+        for panel, label in zip(panels, ('truth', 'subtitle input', 'ProPainter'), strict=False):
             cv2.putText(panel, label, (5,16), cv2.FONT_HERSHEY_SIMPLEX, .45, (0,255,255), 1)
         cv2.imwrite(str(args.frames.parent / f'comparison-{j}.png'), np.vstack(panels))
     print(json.dumps(metrics))

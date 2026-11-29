@@ -7,9 +7,19 @@ import pytest
 from videowipe.errors import InvalidInputError
 from videowipe.inpainters.sttn import _blend_frame_regions
 from videowipe.plan import (
-    MaskAsset, Segment, Source, TemporalResolution, Track, WipePlan,
-    execution_masks, is_temporal, load_wipe_plan, predicted_mask_at,
-    remove_union_mask, save_wipe_plan, validate_plan,
+    MaskAsset,
+    Segment,
+    Source,
+    TemporalResolution,
+    Track,
+    WipePlan,
+    execution_masks,
+    is_temporal,
+    load_wipe_plan,
+    predicted_mask_at,
+    remove_union_mask,
+    save_wipe_plan,
+    validate_plan,
 )
 
 
@@ -47,7 +57,8 @@ def test_protection_projection_roundtrip_and_pixel_identity(tmp_path):
     loaded = load_wipe_plan(path)
     assert loaded.schema_version == 2
     assert np.array_equal(execution_masks(loaded, 4)[1](9), frame_mask(9))
-    other = deepcopy(plan.tracks[1]); other.id = other.mask_key = 'other'
+    other = deepcopy(plan.tracks[1])
+    other.id = other.mask_key = 'other'
     plan.tracks.append(other)
     assert np.array_equal(execution_masks(plan, 4)[1](9), frame_mask(9))
     plan.tracks[1].segments = [Segment(0, 10)]
@@ -60,15 +71,19 @@ def test_protection_validation_and_v1_compatibility(tmp_path):
     plan = protected_plan()
     for version in (0, 4, 2.5, True):
         plan.schema_version = version
-        with pytest.raises(InvalidInputError): validate_plan(plan)
+        with pytest.raises(InvalidInputError):
+            validate_plan(plan)
     plan.schema_version = 1
-    with pytest.raises(InvalidInputError, match='require'): validate_plan(plan)
+    with pytest.raises(InvalidInputError, match='require'):
+        validate_plan(plan)
     plan.schema_version = 2
     plan.tracks[1].segments = []
-    with pytest.raises(InvalidInputError): validate_plan(plan)
+    with pytest.raises(InvalidInputError):
+        validate_plan(plan)
     plan.tracks[1].segments = [Segment(0, 10)]
     plan.tracks[1].mask[:] = 0
-    with pytest.raises(InvalidInputError): validate_plan(plan)
+    with pytest.raises(InvalidInputError):
+        validate_plan(plan)
     plan.tracks.pop()
     plan.schema_version = 1
     path, _ = save_wipe_plan(plan, str(tmp_path))
@@ -78,14 +93,19 @@ def test_protection_validation_and_v1_compatibility(tmp_path):
 
 def test_file_backends_reject_protection_before_loading(tmp_path, monkeypatch):
     import cv2
+
     from videowipe import WipeEngine, WipeRequest
+    from videowipe.external import ExternalInpainter
     from videowipe.plan import compute_source
     video = tmp_path / 'source.mp4'
     writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'mp4v'), 10, (48, 32))
-    for _ in range(10): writer.write(np.zeros((32, 48, 3), np.uint8))
+    for _ in range(10):
+        writer.write(np.zeros((32, 48, 3), np.uint8))
     writer.release()
-    plan = protected_plan(); plan.source = compute_source(str(video))
+    plan = protected_plan()
+    plan.source = compute_source(str(video))
     path, _ = save_wipe_plan(plan, str(tmp_path / 'plan'))
+    monkeypatch.setattr(ExternalInpainter, 'inpaint', lambda *args: pytest.fail('must reject before backend execution'))
     for options in ({'external_command': 'unused'}, {'model': 'propainter'}):
         with WipeEngine(task='clean', **options) as engine:
             monkeypatch.setattr(engine, '_ensure_model', lambda: pytest.fail('must reject before model load'))

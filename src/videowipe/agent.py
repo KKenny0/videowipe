@@ -1,16 +1,15 @@
 """Optional local coding-agent integration for intent selection."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import errno
 import json
-import shlex
 import shutil
 import subprocess
-from typing import Iterable
+from collections.abc import Iterable
+from dataclasses import dataclass
 
-from videowipe.detect import CleanCandidate
-
+from videowipe._infra import split_command
+from videowipe.detection.types import CleanCandidate
 
 _AGENT_COMMANDS = {
     "codex": ["codex", "exec", "-"],
@@ -95,7 +94,7 @@ def _resolve_agent_command(agent: str) -> list[str] | None:
         return None
     command = _AGENT_COMMANDS.get(key.lower())
     if command is None:
-        command = shlex.split(key)
+        command = split_command(key)
     if not command or shutil.which(command[0]) is None:
         return None
     return command

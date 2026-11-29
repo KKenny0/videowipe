@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Mapping, Optional, Sequence, Union
+from typing import Any
 
 from videowipe.errors import ProcessingCancelledError
 
-Pathish = Union[str, os.PathLike]
+Pathish = str | os.PathLike
 
 
 @dataclass(frozen=True)
@@ -21,20 +22,20 @@ class WipeRequest:
 
     video: Pathish
     output_dir: Pathish = "result/"
-    mask: Optional[Pathish] = None
+    mask: Pathish | None = None
     detector: Any = None
     targets: Sequence[str] = ()
-    intent: Optional[str] = None
-    agent: Optional[str] = None
+    intent: str | None = None
+    agent: str | None = None
     regions: Sequence[str] = ()
     preview: bool = False
     confirm: bool = False
-    detect_mode: Optional[str] = None
-    ocr: Optional[str] = None
+    detect_mode: str | None = None
+    ocr: str | None = None
     plan: Any = None  # a WipePlan, a path to wipe_plan.json, or None; mutually exclusive with mask
     # STTN-only comparison trial, half-open source-frame interval [start, end).
-    trial_range: Optional[tuple[int, int]] = None
-    prediction_cache_dir: Optional[Pathish] = None
+    trial_range: tuple[int, int] | None = None
+    prediction_cache_dir: Pathish | None = None
 
 
 @dataclass(frozen=True)
@@ -44,10 +45,10 @@ class ProgressEvent:
     phase: str
     completed: int = 0
     total: int = 0
-    message: Optional[str] = None
+    message: str | None = None
 
     @property
-    def fraction(self) -> Optional[float]:
+    def fraction(self) -> float | None:
         if self.total <= 0:
             return None
         return min(1.0, max(0.0, self.completed / self.total))
@@ -61,7 +62,7 @@ class WipeResult:
     """Structured outcome of one SDK request."""
 
     output_path: str
-    backend: Optional[str]
+    backend: str | None
     mask_source: str
     artifacts: Sequence[str] = ()
     timings: Mapping[str, float] = field(default_factory=dict)

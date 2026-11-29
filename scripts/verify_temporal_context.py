@@ -6,16 +6,16 @@ Output clips are silent, cropped comparison strips: source / 0 / 5 / 25 padding.
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import subprocess
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
 
 from videowipe import WipeEngine
 from videowipe.inpainters import sttn
-from videowipe.plan import load_wipe_plan, execution_masks
+from videowipe.plan import execution_masks, load_wipe_plan
 
 
 def main():
@@ -29,7 +29,7 @@ def main():
     plan_path = Path(f'result/local-subtitle-tightening/{args.sample}/final-plan/wipe_plan.json')
     plan = load_wipe_plan(str(plan_path))
     static, alpha = execution_masks(plan, 4)
-    modes = sttn.get_inpaint_mode(plan.source.height, int(plan.source.width * 3 / 16), static)
+    modes = sttn.compute_inpaint_bands(plan.source.width, plan.source.height, static)
     cap = cv2.VideoCapture(str(video))
     fps = cap.get(cv2.CAP_PROP_FPS)
     frames = []
@@ -45,7 +45,7 @@ def main():
     outputs, rows = [], []
     with WipeEngine(task='clean', device='mps') as engine:
         engine._ensure_model()
-        backend = engine._task_impl.inpainter.backend
+        backend = engine._inpainter.backend
         for padding in (0, 5, 25):
             started = time.monotonic()
             result = []
@@ -60,7 +60,7 @@ def main():
                 for index in range(max(first, start), min(last, start + 25)):
                     prepared = [cv2.cvtColor(cv2.resize(pred[index - lo],
                                 (plan.source.width, bottom - top)), cv2.COLOR_RGB2BGR)
-                                for pred, (top, bottom) in zip(crops, modes)]
+                                for pred, (top, bottom) in zip(crops, modes, strict=False)]
                     source = frames[index - 100]
                     mask = masks[index - first]
                     if mask.ndim == 2:
@@ -74,7 +74,7 @@ def main():
             print(args.sample, rows[-1], flush=True)
         runtime = backend.benchmark_metadata()
     # Motion comes from the source, never from each candidate's reconstruction.
-    for result, row in zip(outputs, rows):
+    for result, row in zip(outputs, rows, strict=False):
         errors, boundaries = [], []
         for j in range(1, len(result)):
             gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in sources[j-1:j+1]]
@@ -99,7 +99,7 @@ def main():
     try:
         for j, source in enumerate(sources):
             strips = [source[y:].copy()] + [r[j][y:].copy() for r in outputs]
-            for strip, label in zip(strips, ['source', 'padding 0', 'padding 5', 'padding 25']):
+            for strip, label in zip(strips, ['source', 'padding 0', 'padding 5', 'padding 25'], strict=False):
                 cv2.putText(strip, label, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, .6, (0, 255, 255), 2)
             image = np.vstack(strips)
             pipe.stdin.write(image.tobytes())

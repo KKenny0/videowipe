@@ -1,7 +1,9 @@
 """Every temporal prediction contributes equally, including overlapping windows."""
 import itertools
+
 import numpy as np
-from videowipe.inpainters.sttn import blend_frames, _process_segment
+
+from videowipe.inpainters.sttn import _process_segment, blend_frames
 
 
 def test_temporal_fusion_is_order_independent_with_repeated_frame_ids():

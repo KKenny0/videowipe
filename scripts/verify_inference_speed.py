@@ -10,21 +10,27 @@ import argparse
 import hashlib
 import importlib.util
 import json
-from pathlib import Path
 import statistics
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
 
+from videowipe._media import read_mask
 from videowipe.inpainters import sttn
 from videowipe.inpainters.base import InpaintJob
-from videowipe.tasks.base import read_mask
 from videowipe.plan import (
-    MaskAsset, Segment, TemporalResolution, Track, WipePlan, compute_source, execution_masks,
+    MaskAsset,
+    Segment,
+    TemporalResolution,
+    Track,
+    WipePlan,
+    compute_source,
+    execution_masks,
 )
 
 
@@ -65,12 +71,12 @@ def verify_temporal(baseline, root, output, weight):
             digest = hashlib.sha256()
             calls = 0
 
-            def capture(*args):
+            def capture(*args, original_blend=original_blend, digest=digest):
                 frame = original_blend(*args)
                 digest.update(frame.tobytes())
                 return frame
 
-            def count_segment(*args):
+            def count_segment(*args, original_segment=original_segment):
                 nonlocal calls
                 calls += 1
                 return original_segment(*args)
@@ -185,7 +191,7 @@ def main():
                             shape=(last - first, height, width, 3),
                         )
 
-                        def capture(*values):
+                        def capture(*values, original=original, raw=raw):
                             nonlocal index
                             frame = original(*values)
                             raw[index] = frame
@@ -210,7 +216,7 @@ def main():
                     if raw is not None:
                         assert index == last - first
                         raw.flush()
-                        del raw
+                        del capture, raw
                     check = cv2.VideoCapture(result.output_path)
                     assert int(check.get(cv2.CAP_PROP_FRAME_COUNT)) == last - first
                     assert int(check.get(3)) == width and int(check.get(4)) == height * 2
@@ -252,7 +258,7 @@ def main():
         }
         # CPU/MPS cleaned crops, one row per timestamp, for actual bitmap review.
         rows = []
-        ys, xs = np.where(active)
+        ys, _xs = np.where(active)
         top, bottom = max(0, int(ys.min()) - 20), min(cpu.shape[1], int(ys.max()) + 21)
         for index in (0, len(cpu) // 2, len(cpu) - 1):
             pair = np.hstack((cpu[index, top:bottom], mps[index, top:bottom]))
