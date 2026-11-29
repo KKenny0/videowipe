@@ -4,12 +4,13 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import closing
+from copy import deepcopy
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-import cv2
 import numpy as np
 
 from videowipe._config import MAX_SPATIAL_BOXES_PER_FRAME
@@ -103,7 +104,7 @@ class CleanPlanDraft:
         self._result = result
         self._source = source
         self._proposed_remove_ids = frozenset(proposed_remove_ids)
-        self._resolved_request = dict(resolved_request)
+        self._resolved_request = deepcopy(dict(resolved_request))
         self._user_directed = user_directed
 
     @property
@@ -118,7 +119,7 @@ class CleanPlanDraft:
 
     @property
     def resolved_request(self) -> dict[str, Any]:
-        return dict(self._resolved_request)
+        return deepcopy(self._resolved_request)
 
     @property
     def frame_shape(self) -> tuple[int, int]:
@@ -141,12 +142,15 @@ class CleanPlanDraft:
     def with_remove_ids(
         self, remove_ids: Iterable[str], *, user_directed: bool = True,
     ) -> CleanPlanDraft:
+        request = self.resolved_request
+        if user_directed and "agent_decision" in request:
+            request["agent_decision"]["selection_source"] = "user_selection"
         return CleanPlanDraft(
             self._video_path,
             self._result,
             self._source,
             remove_ids,
-            self._resolved_request,
+            request,
             user_directed,
         )
 
@@ -197,6 +201,8 @@ class CleanPlanDraft:
         resolved = dict(self._resolved_request if request is None else request)
         resolved.setdefault("intent", intent)
         resolved.setdefault("targets", list(effective_targets))
+        from videowipe.agent import AgentSelectionResult
+        resolved["agent_decision"] = AgentSelectionResult("not_requested").diagnostic()
         return CleanPlanDraft(
             self._video_path,
             self._result,
@@ -226,13 +232,9 @@ def build_recognizer(ocr_mode: str):
 
 
 def _agent_selection(agent: str, candidates: Sequence[Any], intent: str):
-    from videowipe.agent import select_with_agent
+    from videowipe.agent import select_with_agent_result
 
-    selected_ids = select_with_agent(agent, candidates, intent)
-    if selected_ids is None:
-        return None
-    wanted = set(selected_ids)
-    return [candidate for candidate in candidates if candidate.id in wanted]
+    return select_with_agent_result(agent, candidates, intent)
 
 
 def _warn_if_timestamp_unresolved(
@@ -261,7 +263,9 @@ def prepare(
     ocr: str = "auto",
     recognizer_builder: Callable[[str], Any] = build_recognizer,
     agent_selector: Callable[[str, Sequence[Any], str], Any] = _agent_selection,
+    on_agent_decision: Callable[[dict], None] | None = None,
     warn: Callable[[str], None] = logger.warning,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> CleanPlanDraft:
     """Interpret a request, detect candidates, and return its reviewable draft."""
     from videowipe.detection.candidates import detect_clean_candidates
@@ -303,18 +307,32 @@ def prepare(
         consistency=params["consistency"],
         subtitle_fallback=params["subtitle_fallback"],
         recognizer=recognizer_builder(ocr),
+        check_cancelled=check_cancelled,
     )
     selected = select_clean_candidates(
         result.candidates, targets=effective_targets, intent=intent,
     )
     _warn_if_timestamp_unresolved(effective_targets, result.candidates, warn)
-    if agent and intent:
-        agent_selected = agent_selector(agent, result.candidates, intent)
-        if agent_selected is None:
-            warn("Agent selection unavailable; using local rules.")
-        else:
-            selected = agent_selected
+    from videowipe.agent import AgentSelectionResult
 
+    decision = AgentSelectionResult("not_requested", reason="intent_required" if agent and not intent else None)
+    if agent and intent:
+        outcome = agent_selector(agent, result.candidates, intent)
+        if isinstance(outcome, AgentSelectionResult):
+            decision = outcome
+            if decision.status == "success":
+                selected = [c for c in result.candidates if c.id in decision.selected_ids]
+        elif outcome is None:
+            decision = AgentSelectionResult("execution_failed", reason="legacy_selector_failed")
+        else:
+            # Preserve custom selectors returning candidate lists, including [].
+            selected = list(outcome)
+            decision = AgentSelectionResult("success", tuple(c.id for c in selected))
+        if decision.status != "success":
+            warn(f"Agent selection {decision.status} ({decision.reason}); using local rules.")
+
+    if on_agent_decision is not None:
+        on_agent_decision(decision.diagnostic())
     return CleanPlanDraft(
         video_path,
         result,
@@ -326,6 +344,7 @@ def prepare(
             "regions": requested_regions,
             "detect_mode": detect_mode,
             "ocr": ocr,
+            "agent_decision": decision.diagnostic(),
         },
         bool(target_list or intent or region_list),
     )
@@ -427,21 +446,10 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
                for track in tracks_here):
             needs_probe.add(index)
     if needs_probe and video_path is not None:
-        reader = cv2.VideoCapture(video_path)
-        try:
-            if not reader.isOpened():
-                raise ValueError("Cannot open video for local subtitle boundary checks")
-            for index in sorted(needs_probe - failed):
-                if check_cancelled is not None:
-                    check_cancelled()
-                reader.set(cv2.CAP_PROP_POS_FRAMES, index)
-                ok, frame = reader.read()
-                if not ok:
-                    if index in gap_frames or index in zone_frames:
-                        evidence[index] = []  # treat unreadable probed frame as absent
-                        failed.add(index)
-                        continue
-                    raise ValueError(f"Cannot decode subtitle boundary frame {index}")
+        with closing(temporal.iter_boundary_frames(
+            video_path, sorted(needs_probe - failed), check_cancelled,
+        )) as frames:
+            for index, frame in frames:
                 if index in evidence and index not in missing_all:
                     # Keep the recorded normal-pass evidence; add only the
                     # second chance below.
@@ -461,7 +469,7 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
                 # A white flash or cross-dissolve can hide the subtitle from the
                 # normal pass even inside a short gap. Give the gap probe the
                 # same per-frame, cross-variant second chance as refinement;
-                # unreadable frames and detector errors above never get one.
+                # frames where detection raised are already recorded as failed.
                 if not detect_failed:
                     for track in gap_tracks.get(index, ()):
                         if not temporal.needs_contrast_recovery(
@@ -480,8 +488,6 @@ def _add_spatial_segments(plan, result, selected_ids=None, *, video_path=None, c
                             )
                             break
                 evidence[index] = boxes
-        finally:
-            reader.release()
 
     # Extend segment boundaries across the probed uncertainty zone when every
     # newly covered frame carries its own positive evidence; an observed,

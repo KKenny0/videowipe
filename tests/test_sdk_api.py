@@ -628,8 +628,11 @@ def test_clean_run_writes_plan_and_propagates_warnings(tmp_path, monkeypatch):
     monkeypatch.setattr(temporal, "refine_temporal_presence", refine_with_warning)
     result = engine.run(WipeRequest(video=video, output_dir=out, detector=_PlanFakeDetector()))
     assert "Fixture warning from temporal refinement" in result.warnings
+    assert json.loads((out / "benchmark.json").read_text())["agent_decision"] == result.agent_decision
     preview = engine.run(WipeRequest(video=video, mask=out / "auto_mask.png", output_dir=out, preview=True))
     assert not preview.warnings
+    assert preview.agent_decision["selection_source"] == "manual_mask"
+    assert result.agent_decision["selection_source"] == "local_rules"
 
     # plan artifacts surfaced
     names = {Path(p).name for p in result.artifacts}

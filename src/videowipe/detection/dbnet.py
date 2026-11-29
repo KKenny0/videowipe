@@ -4,13 +4,14 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from videowipe._infra import sha256_file
+from videowipe._media import skip_frames
 from videowipe.detection.types import TextBox
 from videowipe.detection.types import TextDetector as TextDetector
 
@@ -223,13 +224,13 @@ class DBNetDetector:
 # ── Mask generation pipeline ─────────────────────────────────────────────────
 
 def iter_sample_frames_with_indices(
-    video_path: str, count: int = 30
+    video_path: str, count: int = 30, *, check_cancelled: Callable[[], None] | None = None,
 ) -> Iterator[tuple[int, np.ndarray]]:
     """Yield uniformly sampled ``(frame_index, frame)`` pairs.
 
     The frame indices are the real positions in the source video, preserved so
     callers can derive temporal evidence (which frames a candidate was present
-    on). Only successfully read frames are yielded, in ascending index order.
+    on). Readers advance sequentially and a decode failure stops sampling.
     """
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -244,11 +245,16 @@ def iter_sample_frames_with_indices(
     indices = sorted(set(np.linspace(0, total - 1, count, dtype=int)))
 
     try:
+        next_frame = 0
         for idx in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            skip_frames(cap, int(idx) - next_frame, check_cancelled)
+            if check_cancelled is not None:
+                check_cancelled()
             ok, frame = cap.read()
-            if ok:
-                yield int(idx), frame
+            if not ok:
+                raise ValueError(f"Cannot decode sampled source frame {idx}")
+            next_frame = int(idx) + 1
+            yield int(idx), frame
     finally:
         cap.release()
 

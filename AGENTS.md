@@ -6,7 +6,7 @@
 - `src/videowipe/engine.py` owns the public `WipeEngine` and `remove_text` API. Both `run()` and `process()` use the same execution path.
 - `src/videowipe/_config.py` owns shared settings and limits.
 - `src/videowipe/_infra.py` owns shared file, command, and mask utilities.
-- `src/videowipe/_media.py` owns shared video probing and mask I/O.
+- `src/videowipe/_media.py` owns shared video probing, sequential frame advancement, and mask I/O.
 - `src/videowipe/backends.py` owns Torch and ONNX runtime loading.
 - `src/videowipe/detection/` owns auto mask generation and review artifacts. `detect.py` is the compatibility facade.
 - `src/videowipe/plan.py` owns persisted plans and mask projection. `planning.py` turns detection evidence into plan drafts.

@@ -1,4 +1,4 @@
-"""Shared video metadata and mask I/O."""
+"""Shared video metadata, sequential decoding, and mask I/O."""
 from __future__ import annotations
 
 import json
@@ -56,3 +56,19 @@ def ffprobe_video_stream(
     command += ["-show_entries", entries, "-of", "json", os.fspath(video_path)]
     output = subprocess.check_output(command, timeout=timeout, stderr=subprocess.DEVNULL)
     return json.loads(output)["streams"][0]
+
+
+def skip_frames(reader, count: int, check_cancelled=None) -> None:
+    """Consume exactly ``count`` frames from the reader's current position.
+
+    Callers own the reader and track its next ordinal. OpenCV's successful
+    frame seek can still land on another image for timestamp-irregular video;
+    reading forward preserves the same ordinals as a full run from frame zero.
+    """
+    for decoded in range(count):
+        if check_cancelled is not None:
+            check_cancelled()
+        if not reader.read()[0]:
+            raise ValueError(
+                f"Cannot advance source reader by {count} frames; decoded {decoded}"
+            )

@@ -38,11 +38,11 @@
 
 ## 开发状态
 
-v0.11.0 包含清理工作区、审阅保存与任务恢复、时间和保护区域编辑、STTN 预测复用，以及字幕下缘恢复。本版仍有下述画质和 macOS 安装限制。
+v0.11.1 改善白闪和交叉淡化期间的字幕恢复，保留检测失败帧的安全保护，并以实际运行验证 macOS 可用性，不再把 GUI 编译字段作为唯一判断依据。
 
-画质验收仍未完成。短字幕缺口只有每帧都有本轨道的局部检测阳性证据才合并，真实空帧与检测失败帧不再继承邻帧框；该安全修正重新打开多语样片 199–201 白闪帧漏擦问题。第 400 帧行首字形恢复实现保留，交叉淡化帧及复杂背景重建仍需复查。macOS 安装验收仍阻塞：干净安装 opencv-python-headless 4.14.0.94 返回 GUI: COCOA。冒烟现核验实际加载的原生二进制与 headless 发行版 RECORD 哈希，拒绝混装 OpenCV，并在所有平台要求 GUI: NONE。测试通过不代表完整擦除或跨平台 CI 通过；跨平台 CI 结果见发布说明。
+本次复查的白闪、叠化、中文复杂背景和合成描边字幕片段均已由用户按正常播放标准验收通过。这不代表逐像素还原或所有视频都能完整擦除。原用户截图案例因缺少原片和输出视频，仍未验证。macOS 干净安装与实际运行检查通过，继续核验发行版来源和原生二进制 RECORD 完整性。较强的对比度恢复会增加检测开销；验证结果及指标取舍见发布说明。
 
-详见[交付状态](plans/PRODUCT_EXPERIENCE_DELIVERIES.md)和[诊断工具说明](scripts/QUALITY_DIAGNOSTICS.md)。验证结果和已知限制见 [v0.11.0 发布说明](https://github.com/KKenny0/videowipe/releases/tag/v0.11.0)。
+维护或接续实施先读[当前任务入口](NEXT_WORK.md)。历史取舍见[交付记录](plans/PRODUCT_EXPERIENCE_DELIVERIES.md)，工具使用见[诊断说明](scripts/QUALITY_DIAGNOSTICS.md)。验证结果和已知限制见 [v0.11.1 发布说明](https://github.com/KKenny0/videowipe/releases/tag/v0.11.1)。
 
 ## 本地硬字幕去除、视频去水印
 
@@ -252,6 +252,14 @@ videowipe clean input.mp4 -m mask.png -o result/
 | `-g, --gap` | 每个修复分段的帧数；`25` 平衡性能和质量，值越大上下文越多，但计算和内存成本超线性增长 | `25` |
 | `-d, --dual` | 输出中并排显示原片 | 关 |
 | `-m, --mask` | mask 图片路径 | 自动 |
+
+#### Agent 选择诊断
+
+`clean` 命令将 Agent 状态写到 stderr。SDK 可读取 `WipeResult.agent_decision`；沿用返回路径的 `process()` 时，可读取 `WipeEngine.agent_decision`。规划还会将记录保存到 `agent_decision.json` 和 `WipePlan.request["agent_decision"]`。
+
+`status` 包含 `not_requested`、`success`、`command_unavailable`、`timeout`、`execution_failed` 和 `invalid_output`。只有同时提供 Agent 和意图才调用 Agent。合法空选择属于成功，会保留所有候选；失败继续按本地规则选择。重复 ID 会去重，缺少字段、类型非法和未知 ID 均拒绝。
+
+`selection_source` 区分 `agent`、`local_rules`、`user_selection`、`saved_plan` 和 `manual_mask`。执行已有计划时，结果表示本次未调用 Agent，原计划仍保留当时的规划记录。新增诊断仅保存固定原因码和选择来源，不保存 Agent 命令、生成的提示词或进程输出。返回候选列表或 `None` 的旧自定义选择接口继续可用；无法细分原因的旧接口失败标记为 `legacy_selector_failed`。
 
 <details>
 <summary><strong>旧命令：detext</strong></summary>

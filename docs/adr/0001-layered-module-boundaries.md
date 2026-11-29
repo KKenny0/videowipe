@@ -20,7 +20,8 @@ depends on modules that own planning, detection, and execution.
   request, result, progress, and cancellation contracts and depends only on
   `errors` internally.
 - `_config` and `_infra` have no internal imports. `_media` owns shared video
-  probing and mask I/O, with internal imports limited to `_config`,
+  probing, sequential frame advancement (`skip_frames`), and mask I/O,
+  with internal imports limited to `_config`,
   `_infra`, and `errors`.
 - `plan` owns the persisted `WipePlan` contract, validation, and deterministic
   mask projection. It also imports only `_config`, `_infra`, and `errors`. `planning`

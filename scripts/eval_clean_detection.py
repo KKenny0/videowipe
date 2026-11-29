@@ -389,6 +389,7 @@ def _evaluator_source_files() -> list[tuple[str, Path]]:
     package = Path(videowipe.__file__).resolve().parent
     return [
         ("scripts/eval_clean_detection.py", Path(__file__).resolve()),
+        ("src/videowipe/_media.py", package / "_media.py"),
         ("src/videowipe/detect.py", Path(sys.modules["videowipe.detect"].__file__).resolve()),
         *((f"src/videowipe/detection/{path.name}", path) for path in sorted((package / "detection").glob("*.py"))),
         ("src/videowipe/engine.py", Path(sys.modules["videowipe.engine"].__file__).resolve()),

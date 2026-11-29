@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from videowipe._config import DEFAULT_FEATHER_RADIUS
+from videowipe._infra import atomic_write_json
 from videowipe._media import read_frame_info, read_mask, validate_mask_shape
 from videowipe.api import (
     CancellationToken,
@@ -65,6 +66,9 @@ _DEFAULT_WEIGHTS_ONNX = {
     "detext": "sttn",
     "clean": "sttn",
 }
+_LOCAL_RULES_DECISION = {
+    "status": "not_requested", "selection_source": "local_rules", "reason": None,
+}
 
 @cache
 def _module_available(name: str) -> bool:
@@ -95,6 +99,7 @@ class _ExecutionContext:
     legacy_progress: Callable[[int, int], None] | None = None
     warnings: list[str] = field(default_factory=list)
     artifacts: dict[str, None] = field(default_factory=dict)
+    agent_decision: dict = field(default_factory=dict)
 
     def check_cancelled(self) -> None:
         if self.cancellation is not None:
@@ -119,6 +124,9 @@ class _ExecutionContext:
     def record_artifacts(self, *paths: str) -> None:
         for path in paths:
             self.artifacts[path] = None
+
+    def _artifact_snapshot(self) -> tuple[str, ...]:
+        return tuple(self.artifacts)
 
 
 class WipeEngine:
@@ -186,6 +194,7 @@ class WipeEngine:
         self._feather_radius = DEFAULT_FEATHER_RADIUS
         self._output_suffix = "clean" if task == "clean" else "detext"
         self._run_lock = threading.Lock()
+        self._last_agent_decision = _LOCAL_RULES_DECISION.copy()
 
     @property
     def feather_radius(self) -> int:
@@ -214,6 +223,25 @@ class WipeEngine:
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         self.cleanup()
+
+    @property
+    def agent_decision(self) -> dict:
+        """Safe diagnostic snapshot for the most recent request, including process()."""
+        return self._last_agent_decision.copy()
+
+    def _reset_agent_decision(self, ctx: _ExecutionContext, mask=None, plan=None) -> None:
+        ctx.agent_decision = _LOCAL_RULES_DECISION.copy()
+        if mask is not None:
+            ctx.agent_decision.update(selection_source="manual_mask", reason="mask_supplied")
+        elif plan is not None:
+            ctx.agent_decision.update(selection_source="saved_plan", reason="plan_supplied")
+        self._last_agent_decision = ctx.agent_decision.copy()
+
+    def _save_agent_decision(self, output: str, ctx: _ExecutionContext) -> None:
+        if self.task == "clean":
+            path = os.path.join(output, "agent_decision.json")
+            atomic_write_json(path, ctx.agent_decision, indent=2)
+            ctx.record_artifacts(path)
 
     def run(
         self,
@@ -259,6 +287,7 @@ class WipeEngine:
         try:
             ctx = _ExecutionContext(cancellation or CancellationToken(), on_progress)
             ctx.legacy_progress = ctx.inpaint_progress
+            self._reset_agent_decision(ctx, request.mask, request.plan)
             ctx.emit(ProgressEvent("prepare", 0, 1))
             result = self._execute(request, ctx)
             # A final notification cannot retroactively cancel a successful run.
@@ -391,6 +420,8 @@ class WipeEngine:
             self._run_lock.release()
 
     def _execute(self, request: WipeRequest, ctx: _ExecutionContext) -> WipeResult:
+        if not ctx.agent_decision:
+            self._reset_agent_decision(ctx, request.mask, request.plan)
         ctx.check_cancelled()
         video = os.fspath(request.video)
         output = os.fspath(request.output_dir)
@@ -427,12 +458,15 @@ class WipeEngine:
         if mask is not None:
             mask_arr = read_mask(mask)
             mask_path = mask
+            self._save_agent_decision(output, ctx)
         else:
             detector = request.detector or self._detector
             t_detect_start = time.monotonic()
             mask_path = os.path.join(output, "auto_mask.png")
             if self.task == "clean":
                 wipe_plan = self._resolve_clean_plan(request, video, detector, output, ctx)
+                if plan is not None:
+                    self._save_agent_decision(output, ctx)
                 ctx.warnings.extend(wipe_plan.warnings)
                 mask_arr, frame_mask = execution_masks(wipe_plan, feather_radius)
                 self._write_auto_mask(mask_path, mask_arr, ctx, required=True)
@@ -445,12 +479,15 @@ class WipeEngine:
                 self._write_auto_mask(mask_path, mask_arr, ctx, required=False)
             bm["timing"]["detection_s"] = round(time.monotonic() - t_detect_start, 3)
 
+        if self.task == "clean":
+            bm["agent_decision"] = ctx.agent_decision.copy()
         ctx.check_cancelled()
         if preview:
             logger.info("Preview saved to %s", output)
             return WipeResult(
-                output, None, mask_source, artifacts=tuple(ctx.artifacts),
+                output, None, mask_source, artifacts=ctx._artifact_snapshot(),
                 warnings=tuple(ctx.warnings), preview=True,
+                agent_decision=ctx.agent_decision.copy(),
             )
 
         # Validate the plan before loading a backend, including an all-keep
@@ -509,9 +546,10 @@ class WipeEngine:
             output_path=out_path,
             backend=bm["backend"],
             mask_source=mask_source,
-            artifacts=tuple(ctx.artifacts),
+            artifacts=ctx._artifact_snapshot(),
             timings=dict(bm["timing"]),
             warnings=tuple(ctx.warnings),
+            agent_decision=ctx.agent_decision.copy(),
         )
 
     def _inpaint_frames(
@@ -619,6 +657,13 @@ class WipeEngine:
         wanted = {item.strip() for item in answer.split(",") if item.strip()}
         return [candidate for candidate in candidates if candidate.id in wanted]
 
+    @staticmethod
+    def _select_candidates_with_agent(agent, candidates, intent):
+        """Support structured outcomes and legacy custom selectors."""
+        from videowipe.agent import select_with_agent_result
+
+        return select_with_agent_result(agent, candidates, intent)
+
     def plan(
         self,
         request: WipeRequest,
@@ -671,6 +716,7 @@ class WipeEngine:
         ctx = _ExecutionContext(cancellation or CancellationToken(), on_progress)
         self._acquire_run_lock()
         try:
+            self._reset_agent_decision(ctx)
             ctx.emit(ProgressEvent("prepare", 0, 1))
             os.makedirs(output_dir, exist_ok=True)
             draft = self._prepare_clean_draft(
@@ -753,6 +799,12 @@ class WipeEngine:
     def _prepare_clean_draft(self, request, video, detector, output, ctx: _ExecutionContext):
         """Adapt progress, confirmation, and preview artifacts around prepare()."""
         ctx.emit(ProgressEvent("detect", 0, 0))
+
+        def record_decision(decision: dict) -> None:
+            ctx.agent_decision = decision.copy()
+            self._last_agent_decision = decision.copy()
+            self._save_agent_decision(output, ctx)
+
         draft = prepare_clean_plan(
             video,
             detector=detector,
@@ -762,6 +814,9 @@ class WipeEngine:
             regions=request.regions,
             detect_mode=request.detect_mode or self._detect_mode,
             ocr=request.ocr or self._ocr,
+            agent_selector=self._select_candidates_with_agent,
+            on_agent_decision=record_decision,
+            check_cancelled=ctx.check_cancelled,
         )
         self._write_clean_artifacts(draft, draft.proposed_remove_ids, output, ctx)
         if request.confirm:
@@ -773,6 +828,7 @@ class WipeEngine:
                 ],
             )
             draft = draft.with_remove_ids(candidate.id for candidate in selected)
+            record_decision(draft.resolved_request["agent_decision"])
             self._write_clean_artifacts(draft, draft.proposed_remove_ids, output, ctx)
         ctx.emit(ProgressEvent("detect", 1, 1))
         return draft

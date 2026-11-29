@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from itertools import chain
 
 import cv2
@@ -511,7 +511,7 @@ def _classify_region(
 
     edge = x1 < w * 0.12 or x2 > w * 0.88 or y1 < h * 0.18 or y2 > h * 0.80
     if edge and area_ratio < 0.05:
-        return "watermark", f"small persistent edge text in {zone}", True
+        return "watermark", f"small edge text in {zone}; watermark evidence uncertain", False
 
     return "scene_text", f"text in {zone}", False
 
@@ -569,6 +569,8 @@ def detect_clean_candidates(
     consistency: float = 0.4,
     subtitle_fallback: str = "off",
     recognizer: object | None = None,
+    *,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> CleanDetectionResult:
     """Detect removable clean targets from sampled video frames.
 
@@ -598,7 +600,7 @@ def detect_clean_candidates(
     freq = None
 
     for sample_index, frame in iter_sample_frames_with_indices(
-        video_path, sample_count,
+        video_path, sample_count, check_cancelled=check_cancelled,
     ):
         if first_frame is None:
             first_frame = frame
@@ -735,7 +737,7 @@ def detect_clean_candidates(
             (
                 frame
                 for _, frame in iter_sample_frames_with_indices(
-                    video_path, sample_count,
+                    video_path, sample_count, check_cancelled=check_cancelled,
                 )
             ),
             detector,

@@ -1,12 +1,13 @@
 """Frame-level verification and recovery of subtitle evidence."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 
 import cv2
 import numpy as np
 
 from videowipe._config import MAX_SPATIAL_BOXES_PER_FRAME
+from videowipe._media import skip_frames
 from videowipe.detection.candidates import bbox_from_points, bbox_iou, box_overlaps_bbox
 from videowipe.detection.dbnet import TextDetector
 from videowipe.detection.types import CleanDetectionResult, TextBox
@@ -364,6 +365,30 @@ def _descender_extensions(frame, boxes):
     return sorted(set(extra))
 
 
+def iter_boundary_frames(
+    video_path: str,
+    indices: Iterable[int],
+    check_cancelled: Callable[[], None] | None = None,
+) -> Iterator[tuple[int, np.ndarray]]:
+    """Decode the requested subtitle boundary frames in ascending ordinal order."""
+    reader = cv2.VideoCapture(video_path)
+    try:
+        if not reader.isOpened():
+            raise ValueError("Cannot open video for local subtitle boundary checks")
+        next_frame = 0
+        for index in indices:
+            if check_cancelled is not None:
+                check_cancelled()
+            skip_frames(reader, index - next_frame, check_cancelled)
+            ok, frame = reader.read()
+            if not ok:
+                raise ValueError(f"Cannot decode subtitle boundary frame {index}")
+            next_frame = index + 1
+            yield index, frame
+    finally:
+        reader.release()
+
+
 def recover_descenders(
     video_path: str,
     boxes_by_track: dict[str, dict[int, list[tuple[int, int, int, int]]]],
@@ -376,8 +401,9 @@ def recover_descenders(
         return
     reader = cv2.VideoCapture(video_path)
     try:
-        if not reader.isOpened() or not reader.set(cv2.CAP_PROP_POS_FRAMES, indices[0]):
+        if not reader.isOpened():
             raise ValueError("Cannot read subtitle outline evidence")
+        skip_frames(reader, indices[0], check_cancelled)
         for index in range(indices[0], indices[-1] + 1):
             if check_cancelled is not None:
                 check_cancelled()

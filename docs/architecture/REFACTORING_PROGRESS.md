@@ -181,3 +181,22 @@ both archives. The sdist also matched the six split test modules and
 `conftest.py`. A fresh base wheel install passed the SDK smoke test,
 both CLI help commands, and `pip check` from outside the checkout.
 The temporary output directory was removed.
+
+### Integration with main
+
+Integrated v0.11.1 and PRs #20–#27 through `20872d4`. Detection sampling,
+subtitle boundary and outline checks, and STTN trial readers use
+`_media.skip_frames` to preserve source frame ordinals. Planning still
+projects the detected evidence into typed spatial segments. Agent selection
+provenance is captured per execution and follows the clean result, benchmark,
+and planning artifacts. The modular Web UI serves the upstream PNG unchanged.
+
+Ruff, the focused suites, and `make check PYTHON=.venv/bin/python` passed on
+macOS arm64. The full suite reported 566 passed and 6 skips due to absent
+PyTorch. The v0.11.1 wheel and sdist passed archive verification, and the
+base wheel passed installed-package and headless OpenCV smoke checks.
+
+The three manifest source hashes matched. With balanced detection and OCR
+off, the fact evaluator reported legacy reference-mask IoU of 0.393347
+(Chinese), 0.464482 (English), and 0.426613 (multilingual). Annotated keep
+object prediction coverage was 0.0 across the evaluated frames.
