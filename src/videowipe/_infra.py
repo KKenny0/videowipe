@@ -96,10 +96,11 @@ def atomic_write_json(
 def split_command(command: str) -> list[str]:
     if os.name != "nt":
         return shlex.split(command)
-    return [
-        part[1:-1] if len(part) >= 2 and part[0] == part[-1] == '"' else part
-        for part in shlex.split(command, posix=False)
-    ]
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.escape = ""
+    return list(lexer)
 
 
 def feather_mask(mask: np.ndarray, radius: int) -> np.ndarray:

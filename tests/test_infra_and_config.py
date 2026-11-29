@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -190,8 +191,29 @@ def test_sha256_file_reads_in_chunks(tmp_path):
     assert sha256_file(path, chunk_size=3) == hashlib.sha256(payload).hexdigest()
 
 
-def test_split_command_preserves_quoted_windows_paths(monkeypatch):
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (r'"C:\Program Files\python.exe" "a b.py" &', [r"C:\Program Files\python.exe", "a b.py", "&"]),
+        (r"C:\Python\python.exe C:\scripts\a#b.py", [r"C:\Python\python.exe", r"C:\scripts\a#b.py"]),
+        (r'''"C:\Users\O'Brien\python.exe"''', [r"C:\Users\O'Brien\python.exe"]),
+    ],
+)
+def test_split_command_preserves_windows_paths(monkeypatch, command, expected):
     monkeypatch.setattr(_infra, "os", SimpleNamespace(name="nt"))
-    assert split_command(r'"C:\Program Files\python.exe" "a b.py" &') == [
-        r"C:\Program Files\python.exe", "a b.py", "&",
-    ]
+    assert split_command(command) == expected
+
+
+def test_split_command_accepts_shlex_quoted_windows_command(monkeypatch):
+    monkeypatch.setattr(_infra, "os", SimpleNamespace(name="nt"))
+    executable = r"C:\Program Files\python.exe"
+    code = "print('hello')"
+    command = f"{shlex.quote(executable)} -c {shlex.quote(code)}"
+    assert split_command(command) == [executable, "-c", code]
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_split_command_rejects_unclosed_windows_quotes(monkeypatch, quote):
+    monkeypatch.setattr(_infra, "os", SimpleNamespace(name="nt"))
+    with pytest.raises(ValueError, match="No closing quotation"):
+        split_command(f"python {quote}a b.py")

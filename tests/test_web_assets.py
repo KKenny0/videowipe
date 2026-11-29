@@ -93,6 +93,7 @@ def test_javascript_module_syntax(name):
         input=module.read_text(encoding="utf-8"),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert result.returncode == 0, f"{name}: {result.stderr}"
