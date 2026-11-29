@@ -38,11 +38,13 @@
 
 ## Development status
 
-v0.11.1 improves subtitle recovery during white flashes and cross-fades, preserves failed-frame safety, and verifies macOS operation without requiring a GUI-free build.
+v0.12.0 decodes source frames sequentially to preserve their original ordinals during planning, subtitle boundary probes, and trials (#25, #22). Agent selection status and fallback source are reported in `WipeResult.agent_decision`, the CLI, and `agent_decision.json` (#24, #16). CI checks isolated wheel installs on macOS arm64 using `macos-15` (#23, #28). Windows fixes cover quoted command arguments and UTF-8 decoding in the Node check (#28).
 
-The reviewed white-flash, cross-fade, Chinese complex-background, and synthetic outlined-subtitle clips passed user acceptance at normal playback speed. This does not promise pixel-perfect reconstruction or complete removal on every video. The original user screenshot case remains unverified because its source and output videos are unavailable. macOS clean installation and operational checks passed; provider identity and native RECORD integrity checks remain enforced. Strong contrast recovery may require more detection work. See the release notes for verification results and metric tradeoffs.
+The seven-phase internal refactor (#28) split detection into `detection/` modules and separated HTTP, workflow, and job state in `server/`, with `create_app()` and `JobStore`. The local UI loads zero-build `web/static/*` assets with the elephant eraser logo. The package import graph has zero cycles, and CI runs AST architecture tests and Ruff. The refactor preserves the public SDK exports (`videowipe.__all__`), CLI and HTTP OpenAPI contracts, and persisted `wipe_plan.json` (v1 to v3) and `job.json` (v1) formats.
 
-For maintenance or the next implementation task, start with [current work](NEXT_WORK.md). See the [historical delivery record](plans/PRODUCT_EXPERIENCE_DELIVERIES.md) and [diagnostic tools](scripts/QUALITY_DIAGNOSTICS.md). See [v0.11.1 release notes](https://github.com/KKenny0/videowipe/releases/tag/v0.11.1) for verification results and known limitations.
+Visual acceptance covers the reviewed clips. For #22, the user accepted the corrected Chinese output after AI self-review. Pixel-perfect reconstruction across arbitrary videos remains unverified. The original screenshot case still lacks source and output videos. The five-user study (#14) and end-to-end human and machine cost measurement (#15) remain open. CI did not re-verify the optional Torch/MPS export stack.
+
+For maintenance or the next implementation task, start with [current work](NEXT_WORK.md). See the [historical delivery record](plans/PRODUCT_EXPERIENCE_DELIVERIES.md) and [diagnostic tools](scripts/QUALITY_DIAGNOSTICS.md). Verification results and known limitations are in the [v0.12.0 release notes](https://github.com/KKenny0/videowipe/releases/tag/v0.12.0).
 
 ## Remove hardcoded subtitles, watermarks, and logos locally
 

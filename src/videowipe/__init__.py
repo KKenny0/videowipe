@@ -1,6 +1,6 @@
 """VideoWipe - an embeddable video-cleanup engine."""
 
-__version__ = "0.11.1"
+__version__ = "0.12.0"
 
 from videowipe.api import CancellationToken, ProgressEvent, WipeRequest, WipeResult
 from videowipe.detection import (

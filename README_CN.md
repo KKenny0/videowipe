@@ -38,11 +38,13 @@
 
 ## 开发状态
 
-v0.11.1 改善白闪和交叉淡化期间的字幕恢复，保留检测失败帧的安全保护，并以实际运行验证 macOS 可用性，不再把 GUI 编译字段作为唯一判断依据。
+v0.12.0 改用顺序解码，让生成计划、探测字幕边界和试擦都能对齐原视频的帧序号（#25、#22）。SDK 的 `WipeResult.agent_decision`、CLI 和 `agent_decision.json` 均可查看 Agent 选择状态与回退来源（#24、#16）。CI 在 `macos-15` 上持续检查 macOS arm64 wheel 的独立安装（#23、#28）。Windows 下修复了带引号命令参数解析和 Node 检查的 UTF-8 解码问题（#28）。
 
-本次复查的白闪、叠化、中文复杂背景和合成描边字幕片段均已由用户按正常播放标准验收通过。这不代表逐像素还原或所有视频都能完整擦除。原用户截图案例因缺少原片和输出视频，仍未验证。macOS 干净安装与实际运行检查通过，继续核验发行版来源和原生二进制 RECORD 完整性。较强的对比度恢复会增加检测开销；验证结果及指标取舍见发布说明。
+七阶段内部架构收敛（#28）将检测拆为 `detection/` 下的模块，并在 `server/` 中分开 HTTP 接口、工作流和任务状态，引入 `create_app()` 和 `JobStore`。本地界面直接加载无需构建的 `web/static/*` 资源，采用大象橡皮擦标志。包内已消除循环导入，CI 运行 AST 架构测试和 Ruff 检查。重构保留了 SDK 公开导出（`videowipe.__all__`）、CLI 和 HTTP OpenAPI 契约，以及 `wipe_plan.json`（v1 至 v3）和 `job.json`（v1）的持久化格式。
 
-维护或接续实施先读[当前任务入口](NEXT_WORK.md)。历史取舍见[交付记录](plans/PRODUCT_EXPERIENCE_DELIVERIES.md)，工具使用见[诊断说明](scripts/QUALITY_DIAGNOSTICS.md)。验证结果和已知限制见 [v0.11.1 发布说明](https://github.com/KKenny0/videowipe/releases/tag/v0.11.1)。
+效果验收只覆盖已审阅的片段。#22 的修复版中文输出通过 AI 自验收后，用户确认结项。逐像素还原仍需按素材验证，原截图案例仍缺少原片和输出视频。五位用户试用（#14）与端到端人机总成本测量（#15）仍未完成，CI 也未重新验证可选的 Torch/MPS 导出链路。
+
+维护或接续实施先读[当前任务入口](NEXT_WORK.md)。历史取舍见[交付记录](plans/PRODUCT_EXPERIENCE_DELIVERIES.md)，工具使用见[诊断说明](scripts/QUALITY_DIAGNOSTICS.md)。验证结果和已知限制见 [v0.12.0 发布说明](https://github.com/KKenny0/videowipe/releases/tag/v0.12.0)。
 
 ## 本地硬字幕去除、视频去水印
 
